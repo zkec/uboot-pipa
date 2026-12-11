@@ -1,158 +1,487 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Emulate the real wrapper, stopping at U-Boot/Android entry, not running an OS."""
+"""Exercise the actual direct-entry ARM64 U-Boot routines with synthetic hardware handoffs."""
 import sys
 if not __debug__:
-    raise SystemExit("Refusing optimized Python: wrapper checks must stay enabled")
+    raise SystemExit("Refusing optimized Python: verification checks must stay enabled")
+
 import argparse
 import gc
 import gzip
 import hashlib
 import json
+import re
 from pathlib import Path
 import struct
-from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM,UC_HOOK_CODE,UC_HOOK_MEM_WRITE
-import unicorn.arm64_const as reg
+import subprocess
+
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ
+from unicorn import arm64_const as reg
+
 from fdt import properties
-from layout import initrd_range,DT_BYTES
+from formats import android_boot
+from layout import DT_BYTES, FB, initrd_range, overlaps, tree_ranges
 
 
-def sha(data):return hashlib.sha256(data).hexdigest()
+ROOT = Path(__file__).resolve().parents[1]
+U64 = struct.Struct('>Q')
+# Independent consumer of the documented wire format.
+DIRECTORY = struct.Struct('<8s20Q32s')
+FIELDS = (
+    'total_size android_load android_offset android_bytes android_extent '
+    'control_offset control_bytes reference_offset reference_bytes fit_offset fit_bytes '
+    'control_dtb linux_dtb linux_load linux_capacity linux_initrd initrd_capacity '
+    'uboot_arena_start uboot_arena_size android_requires_initrd'
+).split()
+VALID = ('normal', 'el1t', 'el2h', 'el2t', 'live-bootargs', 'linux-load')
 
-def set_property(tree,path,name,value):
-    data=bytearray(tree);h=struct.unpack_from('>10I',data);pos=h[2];names=data[h[3]:h[3]+h[8]];stack=[]
-    while pos<h[2]+h[9]:
-        token=struct.unpack_from('>I',data,pos)[0];pos+=4
-        if token==1:
-            end=data.index(0,pos);stack.append(data[pos:end].decode());pos=(end+4)&~3
-        elif token==2:stack.pop()
-        elif token==3:
-            n,off=struct.unpack_from('>II',data,pos);pos+=8
-            key=names[off:].split(b'\0',1)[0].decode()
-            if '/'+('/'.join(stack[1:]))==path and key==name:
-                assert len(value)==n,(name,n,len(value));data[pos:pos+n]=value;return bytes(data)
-            pos=(pos+n+3)&~3
-        elif token==4:pass
-        elif token==9:break
-    raise AssertionError((path,name,'not found'))
 
-def check(out):
-    r=json.loads((out/'report.json').read_text());image=(out/'selector.img').read_bytes()
-    assert r['device']=='pipa' and r['ram_only'] and not r['installation_supported']
-    assert sha(image)==r['image_sha256']
-    kernel=image[r['kernel_offset']:r['kernel_offset']+r['wrapped_kernel_bytes']]
-    tree=(out/'build/reference.dtb').read_bytes();old_props=properties(tree)
-    control=(out/'build/control.dtb').read_bytes();control_props=properties(control)
-    symbols=r['symbols'];offset=r['selector_offset'];layout=r['layout'];base=layout['android_load']
-    expected_dtb=layout['control_dtb'];uboot=kernel[offset+symbols['uboot_blob']:offset+symbols['uboot_end']]
-    fit=kernel[offset+symbols['fit_blob']:offset+symbols['fit_end']]
-    fit_props=properties(fit)
-    assert sha(fit)==r['fit_sha256'] and sha(uboot)==r['u_boot_sha256']
-    assert sha(fit_props[('/images/ramdisk','data')])==r['initramfs_sha256']
-    assert sha(gzip.decompress(fit_props[('/images/kernel','data')]))==r['linux_kernel_sha256']
-    original_initrd=initrd_range(old_props)
-    memory=next(p for (p,k),v in old_props.items() if k=='device_type' and v==b'memory\0')
-    reserved=next(p for (p,k),v in old_props.items() if p.startswith('/reserved-memory/') and k=='reg' and len(v)==16)
-    # Choose an unmapped-by-plan address for the original DT fixture.
-    used=[(base,len(kernel)),(layout['control_dtb'],DT_BYTES),(layout['linux_dtb'],DT_BYTES),
-          (layout['linux_load'],layout['linux_capacity']),(layout['linux_initrd'],layout['initrd_capacity']),
-          (layout['uboot_arena_start'],layout['uboot_arena_size'])]
-    if original_initrd:used.append(original_initrd)
-    from layout import overlaps
-    dt=next(x for x in range(0x90000000,0xf0000000,DT_BYTES) if all(not overlaps((x,DT_BYTES),a) for a in used))
-    cases=[('normal',None),('el1t',None),('el2h',None),('el2t',None),
-           ('wrong-load',None),('bad-magic',None),('oversized-fdt',None),('unaligned-fdt',None),
-           ('foreign-board',None),('foreign-compatible',None),('changed-memory',None),
-           ('new-reservation',None),('missing-bootargs',None),('fdt-in-source',None),
-           ('fdt-in-output',None),('fdt-in-arena',None),('fdt-in-stack',None),('fdt-in-framebuffer',None)]
-    if original_initrd:cases += [('initrd-in-output',None),('initrd-in-framebuffer',None),('missing-initrd',None)]
-    results=[]
-    for name,_ in cases:
-        actual_base=base+0x200000 if name=='wrong-load' else base
-        tree_addr=dt;original_tree=bytes(tree)
-        if name=='bad-magic':original_tree=b'BAD!'+tree[4:]
-        elif name=='oversized-fdt':original_tree=tree[:4]+struct.pack('>I',DT_BYTES+4)+tree[8:]
-        elif name=='foreign-board':original_tree=set_property(tree,'/','qcom,board-id',struct.pack('>II',0x35,0))
-        elif name=='foreign-compatible':
-            v=old_props[('/','compatible')];original_tree=set_property(tree,'/','compatible',b'X'+v[1:])
-        elif name=='changed-memory':
-            v=bytearray(old_props[(memory,'reg')]);v[-1]^=1;original_tree=set_property(tree,memory,'reg',v)
-        elif name=='new-reservation':original_tree=set_property(tree,reserved,'reg',struct.pack('>QQ',layout['control_dtb'],DT_BYTES))
-        elif name=='missing-bootargs':original_tree=tree.replace(b'bootargs\0',b'bootargx\0')
-        elif name=='fdt-in-source':tree_addr=actual_base+offset+symbols['dt_scratch']
-        elif name=='fdt-in-output':tree_addr=expected_dtb
-        elif name=='fdt-in-arena':tree_addr=layout['uboot_arena_start']
-        elif name=='fdt-in-stack':tree_addr=(actual_base+offset+symbols['stack_end']-256)&~7
-        elif name=='fdt-in-framebuffer':tree_addr=0x9c000000
-        elif name in ('initrd-in-output','initrd-in-framebuffer'):
-            start=expected_dtb if name=='initrd-in-output' else 0x9c000000
-            original_tree=set_property(tree,'/chosen','linux,initrd-start',struct.pack('>Q',start))
-            original_tree=set_property(original_tree,'/chosen','linux,initrd-end',struct.pack('>Q',start+0x10000))
-        elif name=='missing-initrd':original_tree=tree.replace(b'linux,initrd-start\0',b'linux,initrd-starx\0')
-        u=Uc(UC_ARCH_ARM64,UC_MODE_ARM)
-        # Map only pages used by this case, including source/scratch and sentinels.
-        mapped=set()
-        def map_region(addr,size):
-            pages=[p for p in range(addr&~4095,(addr+size+4095)&~4095,4096) if p not in mapped]
-            if not pages:return
-            start=previous=pages[0]
-            for page in pages[1:]:
-                if page!=previous+4096:
-                    u.mem_map(start,previous+4096-start);start=page
-                previous=page
-            u.mem_map(start,previous+4096-start)
-            mapped.update(pages)
-        map_region(actual_base,len(kernel));map_region(tree_addr,DT_BYTES);map_region(expected_dtb,DT_BYTES)
-        u.mem_write(actual_base,kernel);u.mem_write(tree_addr,original_tree)
-        sentinel=b'ANDROID INITRD MUST REMAIN UNCHANGED'
-        if original_initrd:
-            map_region(original_initrd[0],4096);u.mem_write(original_initrd[0],sentinel)
-        initial_sp=0x7f008000
-        u.reg_write(reg.UC_ARM64_REG_PSTATE,{'el1t':0x3c4,'el2h':0x3c9,'el2t':0x3c8}.get(name,0x3c5))
-        u.reg_write(reg.UC_ARM64_REG_SP,initial_sp)
-        initial=[tree_addr+(name=='unaligned-fdt'),0x11223344,0x55667788,0x99aabbcc]
-        for i,v in enumerate(initial):u.reg_write(getattr(reg,'UC_ARM64_REG_X'+str(i)),v)
-        state={'target':None,'kernel_writes':[],'output_writes':0}
-        def stop(uc,address,size,target):state['target']=target;uc.emu_stop()
-        android_entry=actual_base+r['original_entry_offset'];uboot_entry=actual_base+offset+symbols['uboot_blob']
-        u.hook_add(UC_HOOK_CODE,stop,'android',begin=android_entry,end=android_entry)
-        u.hook_add(UC_HOOK_CODE,stop,'uboot',begin=uboot_entry,end=uboot_entry)
-        def kernel_write(uc,access,address,size,value,user):state['kernel_writes'].append((address,size))
-        def output_write(uc,access,address,size,value,user):state['output_writes']+=1
-        u.hook_add(UC_HOOK_MEM_WRITE,kernel_write,begin=actual_base,end=actual_base+r['original_kernel_bytes']-1)
-        u.hook_add(UC_HOOK_MEM_WRITE,output_write,begin=expected_dtb,end=expected_dtb+DT_BYTES-1)
-        u.emu_start(actual_base,0,timeout=10_000_000,count=500_000_000)
-        valid=name in ('normal','el1t','el2h','el2t')
-        assert state['target']==('uboot' if valid else 'android'),(name,state,hex(u.reg_read(reg.UC_ARM64_REG_PC)))
-        assert state['kernel_writes']==[(actual_base+4,4),(actual_base+16,8)],(name,state)
-        assert sha(u.mem_read(actual_base,r['original_kernel_bytes']))==r['original_android_kernel_sha256']
-        assert bytes(u.mem_read(tree_addr,len(original_tree)))==original_tree
-        if original_initrd:assert bytes(u.mem_read(original_initrd[0],len(sentinel)))==sentinel
-        actual=[u.reg_read(getattr(reg,'UC_ARM64_REG_X'+str(i))) for i in range(4)]
-        if valid:
-            assert actual==[expected_dtb,0,0,0],(name,actual)
-            assert bytes(u.mem_read(uboot_entry,len(uboot)))==uboot
-            fit_addr=actual_base+offset+symbols['fit_blob']
-            assert sha(u.mem_read(fit_addr,len(fit)))==r['fit_sha256']
-            header=bytes(u.mem_read(expected_dtb,40));size=struct.unpack_from('>I',header,4)[0]
-            props=properties(bytes(u.mem_read(expected_dtb,size)))
-            assert props[('/memory','reg')]==old_props[(memory,'reg')]
-            assert props[('/chosen','bootargs')]==old_props[('/chosen','bootargs')]
-            for key,value in [('pipa,android-image',actual_base),('pipa,android-fdt',tree_addr),('linux,initrd-start',fit_addr),('linux,initrd-end',fit_addr+len(fit))]:
-                assert props[('/chosen',key)]==struct.pack('>Q',value)
-            assert props[('/chosen','pipa,android-sha256')]==bytes.fromhex(r['original_android_kernel_sha256'])
-            assert props[('/chosen','pipa,linux-bootargs')]==control_props[('/chosen','pipa,linux-bootargs')]
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_symbols(elf):
+    output = subprocess.check_output(['llvm-nm', '-n', elf], text=True)
+    syms = {s[2]: int(s[0], 16) for line in output.splitlines()
+            if len(s := line.split()) == 3}
+    return {name: address - syms['_start'] for name, address in syms.items()}
+
+
+def set_property(tree, path, name, value):
+    """Update a single same-size property while leaving FDT structure intact."""
+    data = bytearray(tree)
+    h = struct.unpack_from('>10I', data)
+    pos = h[2]
+    strings = data[h[3]:h[3]+h[8]]
+    nodes = []
+    while pos < h[2]+h[9]:
+        token, = struct.unpack_from('>I', data, pos)
+        pos += 4
+        if token == 1:
+            end = data.index(0, pos)
+            nodes.append(data[pos:end].decode())
+            pos = (end+4) & ~3
+        elif token == 2:
+            nodes.pop()
+        elif token == 3:
+            size, off = struct.unpack_from('>II', data, pos)
+            pos += 8
+            key = strings[off:].split(b'\0', 1)[0].decode()
+            if '/' + '/'.join(nodes[1:]) == path and key == name:
+                assert len(value) == size
+                data[pos:pos+size] = value
+                return bytes(data)
+            pos = (pos+size+3) & ~3
+        elif token == 9:
+            break
+    raise AssertionError((path, name, 'not found'))
+
+
+class Package:
+    def __init__(self, out, build):
+        self.report = r = json.loads((out/'report.json').read_text())
+        image = (out/'selector.img').read_bytes()
+        assert r['device'] == 'pipa' and r['ram_only'] and not r['installation_supported']
+        assert r['boot_mode'] == 'direct-uboot-experimental'
+        assert digest(image) == r['image_sha256']
+        boot = android_boot(image, allow_menu=True)
+        self.image = boot.kernel
+        self.ramdisk = boot.ramdisk
+        assert digest(boot.ramdisk) == r['android_ramdisk_sha256']
+        self.directory_offset = 0x300000
+        magic, *data, sha256 = DIRECTORY.unpack_from(self.image, self.directory_offset)
+        self.d = d = dict(zip(FIELDS, data, strict=True))
+        assert magic == b'PIPADIR2' and d['total_size'] == len(self.image)
+        assert sha256.hex() == r['original_android_kernel_sha256']
+        assert all(r['bundle'][key] == value for key, value in d.items())
+        self.base = d['android_load']
+        self.symbols = read_symbols(build/'u-boot')
+        # Use this build's global-data layout when invoking the real menu command.
+        debug = subprocess.check_output(['llvm-dwarfdump', '--name=fdt_blob', build/'u-boot'], text=True)
+        gd_member = next(block for block in debug.split('DW_TAG_member')
+                         if 'asm-generic/global_data.h' in block)
+        self.gd_fdt = int(re.search(r'DW_AT_data_member_location\s+\((0x[0-9a-f]+)\)', gd_member)[1], 16)
+        generated = (build/'include/generated/generic-asm-offsets.h').read_text()
+        self.gd_flags = int(re.search(r'#define GD_FLAGS (\d+)', generated)[1])
+        self.uboot = (out/'build/u-boot.bin').read_bytes()
+        assert self.uboot == (build/'u-boot-nodtb.bin').read_bytes()
+        native_cmd = next(v for v in self.uboot.split(b'\0') if v.startswith(b'native='))
+        assert b'bootm ${pipa_linux_fit}#native ${pipa_linux_fit}:ramdisk ${fdt_addr_r}' in native_cmd
+        assert b'fdt get value bootargs /chosen pipa,linux-bootargs' in native_cmd
+        assert digest(self.uboot) == r['u_boot_sha256']
+        # The outer Image header carries Android's load alignment and the bundle size.
+        assert self.image[:8] == self.uboot[:8]
+        assert self.image[24:len(self.uboot)] == self.uboot[24:]
+        assert struct.unpack_from('<Q', self.image, 16)[0] == len(self.image)
+        self.stock = self.part('android')
+        self.tree = self.part('reference')
+        self.control = self.part('control')
+        self.fit = self.part('fit')
+        assert digest(self.stock) == r['original_android_kernel_sha256']
+        assert self.image[8:16] == self.stock[8:16]
+        assert digest(self.tree) == r['android_handoff_dtb_sha256']
+        assert digest(self.control) == r['control_dtb_sha256']
+        assert digest(self.fit) == r['fit_sha256']
+        fit = properties(self.fit)
+        for name, role in (('kernel', 'kernel'), ('ramdisk', 'ramdisk')):
+            assert fit[('/configurations/native', role)] == name.encode() + b'\0'
+            blob = fit[('/images/' + name, 'data')]
+            assert fit[('/images/' + name + '/hash', 'value')] == hashlib.sha256(blob).digest()
+        assert digest(gzip.decompress(fit[('/images/kernel', 'data')])) == r['linux_kernel_sha256']
+        assert digest(fit[('/images/ramdisk', 'data')]) == r['initramfs_sha256']
+        props, banks, reserved, self.memory_node = tree_ranges(self.tree)
+        self.props = props
+        self.initrd = initrd_range(props)
+        occupied = [*reserved, (self.base, len(self.image)), (d['control_dtb'], DT_BYTES),
+                    (d['linux_dtb'], DT_BYTES), (d['linux_load'], d['linux_capacity']),
+                    (d['linux_initrd'], d['initrd_capacity']),
+                    (d['uboot_arena_start'], d['uboot_arena_size'])]
+        if self.initrd:
+            occupied.append(self.initrd)
+        self.dt = next(a for start, size in banks
+                       for a in range((max(start, 0x80000000)+4095) & ~4095, min(start+size, 1<<32)-DT_BYTES+1, DT_BYTES)
+                       if all(not overlaps((a, DT_BYTES), r) for r in occupied))
+
+    def part(self, name):
+        offset, size = self.d[name+'_offset'], self.d[name+'_bytes']
+        assert offset >= self.directory_offset + DIRECTORY.size
+        assert 0 < size <= len(self.image)-offset
+        return self.image[offset:offset+size]
+
+
+class Arm:
+    """A sparse RAM map and calls into the linked U-Boot ELF, without MMIO models."""
+    def __init__(self, package, base):
+        self.package = package
+        self.base = base
+        self.u = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        self.pages = set()
+        self.load(base, package.image)
+        self.registers = [reg.UC_ARM64_REG_X0, reg.UC_ARM64_REG_X1,
+                          reg.UC_ARM64_REG_X2, reg.UC_ARM64_REG_X3]
+
+    def map(self, addr, size):
+        assert size > 0
+        first, end = addr & ~4095, (addr+size+4095) & ~4095
+        start = None
+        for page in range(first, end, 4096):
+            if page not in self.pages:
+                self.pages.add(page)
+                if start is None:
+                    start = page
+            elif start is not None:
+                self.u.mem_map(start, page-start)
+                start = None
+        if start is not None:
+            self.u.mem_map(start, end-start)
+
+    def load(self, addr, data):
+        self.map(addr, len(data))
+        self.u.mem_write(addr, data)
+
+    def read(self, addr, size):
+        return bytes(self.u.mem_read(addr, size))
+
+    def address(self, symbol, base=None):
+        return (self.base if base is None else base) + self.package.symbols[symbol]
+
+    def run_until(self, addr, stops):
+        hooks = []
+        def stop(uc, address, size, user):
+            uc.emu_stop()
+        try:
+            for dest in stops:
+                hooks.append(self.u.hook_add(UC_HOOK_CODE, stop, begin=dest, end=dest))
+            self.u.emu_start(addr, 0, timeout=20_000_000, count=400_000_000)
+        finally:
+            for hook in hooks:
+                self.u.hook_del(hook)
+        pc = self.u.reg_read(reg.UC_ARM64_REG_PC)
+        assert pc in stops, ('execution did not reach expected point', hex(pc), [hex(s) for s in stops])
+        return pc
+
+    def call(self, symbol, *args, code_base=None):
+        for register, value in zip(self.registers, args, strict=False):
+            self.u.reg_write(register, value)
+        # A mapped sentinel PC, with a hook that runs before its instruction.
+        return_pc = self.package.d['uboot_arena_start'] + 4096
+        self.map(return_pc, 4)
+        self.u.reg_write(reg.UC_ARM64_REG_LR, return_pc)
+        self.run_until(self.address(symbol, code_base), {return_pc})
+        return self.u.reg_read(reg.UC_ARM64_REG_X0)
+
+    def model_entry_registers(self, level, sctlr):
+        # Unicorn's PSTATE setter can change the visible bits while its CPU
+        # continues to report EL1 through MRS CurrentEL. For alternate startup
+        # states supply the two architectural inputs, with the real guard and
+        # its branches left in place.
+        start = self.address('pipa_entry_guard')
+        end = self.address('pipa_entry_rejected')
+        code = self.read(start, end-start)
+        instructions = {0xd5384244: level << 2,   # mrs x4, CurrentEL
+                        0xd5381004: sctlr,        # mrs x4, SCTLR_EL1
+                        0xd53c1004: sctlr}        # mrs x4, SCTLR_EL2
+        for opcode, value in instructions.items():
+            matches = [start+i for i in range(0, len(code), 4)
+                       if struct.unpack_from('<I', code, i)[0] == opcode]
+            assert len(matches) == 1, ('missing or ambiguous guard MRS', hex(opcode))
+            def read_register(uc, address, size, value):
+                uc.reg_write(reg.UC_ARM64_REG_X4, value)
+                uc.reg_write(reg.UC_ARM64_REG_PC, address+4)
+            self.u.hook_add(UC_HOOK_CODE, read_register, value, begin=matches[0], end=matches[0])
+
+    def prepare_linux_board(self):
+        # Call the actual board hook, including its DRAM discovery and control
+        # FDT selection. Model only the SMCCC call to query the firmware.
+        arena = self.package.d['uboot_arena_start']
+        gd, result = arena+0x110000, arena+0x100000
+        self.map(gd, 4096)
+        self.load(result, bytes(8))
+        self.u.reg_write(reg.UC_ARM64_REG_X18, gd)
+        def psci_version(uc, address, size, user):
+            assert uc.reg_read(reg.UC_ARM64_REG_X0) == 0x84000000
+            sp = uc.reg_read(reg.UC_ARM64_REG_SP)
+            destination, = struct.unpack('<Q', self.read(sp, 8))
+            uc.mem_write(destination, struct.pack('<4Q', 0x10001, 0, 0, 0))
+            uc.reg_write(reg.UC_ARM64_REG_PC, uc.reg_read(reg.UC_ARM64_REG_LR))
+        smc = self.address('__arm_smccc_smc')
+        hook = self.u.hook_add(UC_HOOK_CODE, psci_version, begin=smc, end=smc)
+        try:
+            assert self.call('board_fdt_blob_setup', result) == 0
+            assert self.call('dram_init_banksize') == 0
+        finally:
+            self.u.hook_del(hook)
+        return struct.unpack('<Q', self.read(result, 8))[0]
+
+    def load_linux(self, relocated, control):
+        p = self.package
+        d = p.d
+        fit, = U64.unpack(self.prop_tree(control)[('/chosen', 'pipa,linux-fit')])
+        arena = d['uboot_arena_start']
+        gd, scratch, heap = arena+0x110000, arena+0x100000, arena+0x400000
+        self.u.mem_write(gd+p.gd_flags, struct.pack('<Q', 0x201))  # GD_FLG_RELOC | FULL_MALLOC_INIT
+        self.map(heap, 0x100000)
+        self.call('mem_malloc_init', heap, 0x100000, code_base=relocated)
+        name = scratch + 64
+        self.load(name, b'/images/kernel\0')
+        node = self.call('fdt_path_offset', fit, name, code_base=relocated)
+        assert node < 1 << 31
+        self.load(name, b'data\0')
+        data = self.call('fdt_getprop', fit, node, name, scratch, code_base=relocated)
+        length, = struct.unpack('<I', self.read(scratch, 4))
+        assert fit < data < data + length <= fit + d['fit_bytes']
+        self.load(scratch, struct.pack('<Q', length))
+        self.map(d['linux_load'], d['linux_capacity'])
+        assert self.call('gunzip', d['linux_load'], d['linux_capacity'], data, scratch,
+                         code_base=relocated) == 0
+        decoded_size, = struct.unpack('<Q', self.read(scratch, 8))
+        assert 64 <= decoded_size <= d['linux_capacity']
+        assert digest(self.read(d['linux_load'], decoded_size)) == p.report['linux_kernel_sha256']
+        assert self.call('booti_setup', d['linux_load'], scratch, scratch+8, 0,
+                         code_base=relocated) == 0
+        assert struct.unpack('<QQ', self.read(scratch, 16)) == (d['linux_load'], d['linux_capacity'])
+
+    def boot_android(self, relocated, control, original_dt):
+        # Provide only the relocated global-data fields read by the real command.
+        gd = self.package.d['uboot_arena_start'] + 0x110000
+        self.map(gd, 4096)
+        self.u.mem_write(gd+self.package.gd_fdt, struct.pack('<Q', control))
+        self.u.mem_write(gd+self.package.gd_flags, struct.pack('<Q', 1))  # GD_FLG_RELOC
+        self.u.reg_write(reg.UC_ARM64_REG_X18, gd)
+        # Console/device removal and cache operations run on the tablet. Model
+        # their return here; leave OS_GO and the final ARM64 branch executable.
+        hooks = []
+        def platform_return(uc, address, size, user):
+            uc.reg_write(reg.UC_ARM64_REG_PC, uc.reg_read(reg.UC_ARM64_REG_LR))
+        try:
+            for name in ('bootm_final', 'cleanup_before_linux'):
+                address = self.address(name, relocated)
+                hooks.append(self.u.hook_add(UC_HOOK_CODE, platform_return, begin=address, end=address))
+            entry = self.address('do_pipa_android', relocated)
+            self.run_until(entry, {self.base})
+            actual = [self.u.reg_read(regid) for regid in self.registers]
+            assert actual == [original_dt, 0, 0, 0], ('Android kernel entry registers', actual)
+        finally:
+            for hook in hooks:
+                self.u.hook_del(hook)
+
+    def prop_tree(self, addr):
+        size, = struct.unpack_from('>I', self.read(addr, 8), 4)
+        assert 40 <= size <= DT_BYTES
+        return properties(self.read(addr, size))
+
+
+def one_case(p, case):
+    d = p.d
+    valid = case in VALID or case == 'corrupt-stock'
+    base = p.base + {'wrong-load': 0x200000, 'unaligned-load': 4}.get(case, 0)
+    arm = Arm(p, base)
+    tree = p.tree
+    tree_addr = p.dt
+    if case == 'bad-dtb':
+        tree = b'BAD!' + tree[4:]
+    elif case == 'oversized-dtb':
+        tree = tree[:4] + struct.pack('>I', DT_BYTES+4) + tree[8:]
+    elif case == 'foreign-board':
+        tree = set_property(tree, '/', 'qcom,board-id', struct.pack('>II', 0x35, 0))
+    elif case == 'changed-ram':
+        banks = p.props[(p.memory_node, 'reg')]
+        tree = set_property(tree, p.memory_node, 'reg', banks[:-1] + bytes([banks[-1] ^ 1]))
+    elif case == 'new-reservation':
+        path = next(path for (path, key), value in p.props.items()
+                    if path.startswith('/reserved-memory/') and key == 'reg' and len(value) == 16)
+        tree = set_property(tree, path, 'reg', struct.pack('>QQ', d['control_dtb'], DT_BYTES))
+    elif case == 'live-bootargs':
+        old = p.props.get(('/chosen', 'bootargs'))
+        if old and len(old) > 1:
+            # A different slot specifically detects stale use of the build-time capture.
+            new = old.replace(b'slot_suffix=_a', b'slot_suffix=_b')
+            if new == old:
+                new = (b'X' if old[:1] != b'X' else b'Y') + old[1:]
+            tree = set_property(tree, '/chosen', 'bootargs', new)
+    elif case.startswith('dt-in-'):
+        target = {'dt-in-image': base+0x280000, 'dt-in-control': d['control_dtb'],
+                  'dt-in-linux': d['linux_load'], 'dt-in-arena': d['uboot_arena_start'],
+                  'dt-in-framebuffer': FB[0]}
+        tree_addr = target[case]
+    elif case.startswith('initrd-in-'):
+        start = {'initrd-in-control': d['control_dtb'], 'initrd-in-image': base+0x280000,
+                 'initrd-in-tree': tree_addr, 'initrd-in-framebuffer': FB[0]}[case]
+        tree = set_property(tree, '/chosen', 'linux,initrd-start', U64.pack(start))
+        tree = set_property(tree, '/chosen', 'linux,initrd-end', U64.pack(start + 4096))
+    elif case == 'missing-initrd':
+        tree = tree.replace(b'linux,initrd-start\0', b'linux,initrd-starx\0')
+    elif case in ('fit-out-of-bounds', 'aliased-components'):
+        key, value = (('fit_offset', len(p.image)) if case == 'fit-out-of-bounds'
+                      else ('reference_offset', d['control_offset']))
+        arm.load(base+p.directory_offset+8*(1+FIELDS.index(key)), struct.pack('<Q', value))
+    elif case == 'corrupt-stock':
+        arm.load(base + d['android_offset'] + 60, bytes([p.stock[60] ^ 1]))
+    elif case == 'bad-directory':
+        arm.load(base + p.directory_offset, b'Q')
+
+    arm.load(tree_addr, tree)
+    if case == 'dt-in-framebuffer':
+        # Reject the firmware-reserved address before even reading the DT header.
+        def forbid_read(uc, access, addr, size, value, user):
+            raise AssertionError(('read firmware framebuffer', hex(addr), size))
+        arm.u.hook_add(UC_HOOK_MEM_READ, forbid_read, begin=FB[0], end=FB[0]+FB[1]-1)
+    # Populate both ends of the runtime initramfs with synthetic ABL handoff data.
+    # Mapping these pages also makes unintended modifications observable.
+    sentinels = []
+    if p.initrd:
+        start, size = p.initrd
+        tag = b'ABL ramdisk'
+        sentinels = [(start, tag[:min(len(tag), size)])]
+        if size >= 64:
+            sentinels.append((start+size-32, b'androidboot.slot_suffix=_b\n'))
+        for addr, data in sentinels:
+            arm.load(addr, data)
+    arm.map(d['control_dtb'], DT_BYTES)
+    pstate = {'el1t': 0x3c4, 'el2h': 0x3c9, 'el2t': 0x3c8, 'el3': 0x3cd}
+    arm.u.reg_write(reg.UC_ARM64_REG_PSTATE, pstate.get(case, 0x3c5))
+    modeled = {'el2h': (2, 0), 'el2t': (2, 0), 'el3': (3, 0),
+               'mmu-enabled': (1, 1), 'dcache-enabled': (1, 4)}
+    if case in modeled:
+        arm.model_entry_registers(*modeled[case])
+    x0 = tree_addr + int(case == 'unaligned-dtb')
+    arm.u.reg_write(reg.UC_ARM64_REG_X0, x0)
+    reject = arm.address('pipa_entry_rejected')
+    after_fixups = arm.address('pie_fixup_done')
+    reached = arm.run_until(base, {reject, after_fixups})
+    prepared = 0
+    if reached != reject:
+        # Exercise the upstream save_boot_params and position-independent fixups
+        # before calling the board validation routine, with MMIO never invoked.
+        stack = base + 0x280000
+        arm.u.reg_write(reg.UC_ARM64_REG_SP, stack)
+        prev = arm.call('get_prev_bl_fdt_addr')
+        assert prev == x0, (case, 'lost ABL register x0')
+        if case == 'linux-load':
+            prepared = arm.prepare_linux_board()
         else:
-            assert actual==initial and u.reg_read(reg.UC_ARM64_REG_SP)==initial_sp,(name,actual,initial)
-            assert not state['output_writes'],(name,'failure path wrote output DTB')
-        results.append({'case':name,'target':state['target'],'android_kernel_fdt_initrd_unchanged':True})
-        print('PASS',name,'->',state['target'],flush=True)
-        del u;gc.collect()
-    (out/'qa.json').write_text(json.dumps({'image_sha256':r['image_sha256'],'cases':results,'hardware_tested':False},indent=2)+'\n')
-    r['wrapper_qa_passed']=True
-    (out/'report.json').write_text(json.dumps(r,indent=2)+'\n')
-    print('PASS',len(results),'actual ARM64 wrapper cases. No U-Boot/OS/hardware execution.')
+            prepared = arm.call('pipa_prepare_fdt', prev, base)
+    assert bool(prepared) == valid, (case, 'unexpected acceptance', hex(prepared))
+    target = 'refused'
+    if valid:
+        assert prepared == d['control_dtb']
+        props = arm.prop_tree(prepared)
+        for key, expected in [('pipa,android-image', base+d['android_offset']),
+                              ('pipa,android-load', base),
+                              ('pipa,android-fdt', tree_addr),
+                              ('pipa,linux-fit', base+d['fit_offset'])]:
+            assert props[('/chosen', key)] == U64.pack(expected), (case, key)
+        assert props[('/chosen', 'pipa,android-sha256')].hex() == p.report['original_android_kernel_sha256']
+        live = properties(tree)
+        if ('/chosen', 'bootargs') in live:
+            assert props[('/chosen', 'bootargs')] == live[('/chosen', 'bootargs')]
+        assert props[('/chosen', 'pipa,linux-bootargs')] == properties(p.control)[('/chosen', 'pipa,linux-bootargs')]
+        assert arm.read(base+d['fit_offset'], d['fit_bytes']) == p.fit
+        target = 'prepared'
+        if case in ('normal', 'live-bootargs', 'corrupt-stock', 'linux-load'):
+            # Run the linked ARM64 relocation routine, then execute the actual
+            # Android choice's hash/copy helper from the relocated U-Boot.
+            arena = d['uboot_arena_start']
+            relocated = arena + 0x200000
+            stack = arena + 0x1f0000
+            arm.map(stack-0x20000, 0x20000)
+            arm.map(relocated, max(p.symbols['__bss_end'], len(p.uboot)))
+            arm.u.reg_write(reg.UC_ARM64_REG_SP, stack)
+            arm.call('relocate_code', relocated)
+            outputs = arena + 0x100000
+            arm.load(outputs, bytes(16))
+            original_front = arm.read(base, 256)
+            if case == 'linux-load':
+                arm.load_linux(relocated, prepared)
+                target = 'linux-fit-decompressed-and-entry-verified'
+            elif case == 'normal':
+                arm.boot_android(relocated, prepared, tree_addr)
+                assert arm.read(base, len(p.stock)) == p.stock
+                target = 'stock-kernel-entry-with-live-fdt'
+            else:
+                status = arm.call('pipa_copy_android', prepared, outputs, outputs+8, code_base=relocated)
+                if case == 'corrupt-stock':
+                    assert status and arm.read(outputs, 16) == bytes(16)
+                    assert arm.read(base, 256) == original_front
+                    target = 'android-hash-refused'
+                else:
+                    assert status == 0, (case, 'Android handoff failed', hex(status))
+                    entry, android_fdt = struct.unpack('<QQ', arm.read(outputs, 16))
+                    assert (entry, android_fdt) == (base, tree_addr)
+                    assert arm.read(entry, len(p.stock)) == p.stock
+                    target = 'stock-kernel-and-live-fdt-ready'
+    assert arm.read(tree_addr, len(tree)) == tree, (case, 'modified the incoming FDT')
+    for address, sentinel in sentinels:
+        assert arm.read(address, len(sentinel)) == sentinel, (case, 'modified the incoming initrd')
+    return {'case': case, 'result': target, 'modeled_entry_registers': case in modeled}
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--directory',type=Path,required=True)
-    check(p.parse_args().directory.resolve())
+
+def check(out, build):
+    p = Package(out, build)
+    cases = [*VALID, 'wrong-load', 'unaligned-load', 'el3', 'mmu-enabled', 'dcache-enabled', 'unaligned-dtb', 'bad-dtb', 'oversized-dtb',
+             'foreign-board', 'changed-ram', 'new-reservation', 'dt-in-image', 'dt-in-control',
+             'dt-in-linux', 'dt-in-arena', 'dt-in-framebuffer', 'bad-directory',
+             'fit-out-of-bounds', 'aliased-components', 'corrupt-stock']
+    if p.initrd:
+        cases.extend(['initrd-in-control', 'initrd-in-image', 'initrd-in-tree',
+                      'initrd-in-framebuffer', 'missing-initrd'])
+    results = []
+    for case in cases:
+        result = one_case(p, case)
+        print('PASS', case, result['result'], flush=True)
+        results.append(result)
+        gc.collect()
+    (out/'qa.json').write_text(json.dumps({'image_sha256': p.report['image_sha256'],
+                                          'cases': results, 'hardware_tested': False}, indent=2)+'\n')
+    p.report['direct_entry_qa_passed'] = True
+    (out/'report.json').write_text(json.dumps(p.report, indent=2)+'\n')
+    print(f'PASS {len(results)} ARM64 cases. No OS boot or hardware execution.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--directory', type=Path, required=True)
+    parser.add_argument('--u-boot-build', type=Path, default=ROOT/'.build/u-boot',
+                        help='Matching unstripped U-Boot build with symbols and generated headers')
+    args = parser.parse_args()
+    check(args.directory.resolve(), args.u_boot_build.resolve())

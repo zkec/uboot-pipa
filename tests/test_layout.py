@@ -7,9 +7,31 @@ import tempfile
 import unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'tools'))
 from common import Error
-from make_test_inputs import create,PLAN
+from make_test_inputs import create,PLAN,kernel
 from layout import validate
 from fdt import prepare_control,properties
+
+class LinuxRelocationTests(unittest.TestCase):
+    def test_fixed_kernel_requires_uboots_final_address(self):
+        from build_menu import validate_linux_load
+        import struct
+        image = bytearray(kernel('linux'))
+        struct.pack_into('<Q', image, 24, 0)
+        banks = [(0xa0000000, 0x10000000), (0x80000000, 0x10000000)]
+        validate_linux_load(image, 0x80000000, banks)
+        with self.assertRaises(Error):
+            validate_linux_load(image, 0xa8000000, banks)
+
+    def test_relocatable_kernel_must_have_valid_offset(self):
+        from build_menu import validate_linux_load
+        import struct
+        image = bytearray(kernel('linux'))
+        banks = [(0x80000000, 0x80000000)]
+        validate_linux_load(image, 0xa8000000, banks)
+        struct.pack_into('<Q', image, 8, 0x100000000)
+        with self.assertRaises(Error):
+            validate_linux_load(image, 0xa8000000, banks)
+
 
 @unittest.skipUnless(shutil.which('dtc'),'dtc required for actual DT parser cases')
 class LayoutTests(unittest.TestCase):

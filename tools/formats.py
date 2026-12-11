@@ -61,12 +61,10 @@ MAX_SECTION = 0x2000000
 class AndroidBoot:
     original: bytes
     header: bytes                 # Complete original header page.
-    kernel: bytes                 # Decoded ARM64 kernel used by the wrapper.
+    kernel: bytes                 # Complete decoded ARM64 Image.
     ramdisk: bytes                # Opaque Android ramdisk, unchanged on repack.
     version: int
     extent: int
-    code1: int
-    entry: int
     compressed: bool
     page_size: int
     header_size: int
@@ -100,7 +98,7 @@ def _legacy_id(kernel, ramdisk, second, recovery_dtbo, dtb, version):
     return digest.digest() + bytes(12)
 
 
-def android_boot(data):
+def android_boot(data, *, allow_menu=False):
     """Read canonical Android boot v0-v4 without guessing OEM extensions.
 
     This is a format check, not device/firmware qualification. Modern companion
@@ -170,53 +168,47 @@ def android_boot(data):
         require(original_id in (bytes(32), expected_id),
                 'Legacy Android boot ID is neither zero nor the canonical SHA1; corrupt image or unknown OEM checksum.')
     kernel, extent, compressed = arm64_image(blobs['kernel'])
-    require(not any(marker in kernel for marker in
-                    (b'PIPA-EARLY-HALL', b'PIPA-UBOOT-MENU', b'SHENG-EARLY-HALL', b'SHENG-UBOOT-MENU')),
-            'This is already a selector image. Supply the unwrapped Android boot.img.')
-    code1 = struct.unpack_from('<I', kernel, 4)[0]
-    require(code1 >> 26 == 5, 'Android header code1 is not the supported ARM64 B instruction.')
-    imm = code1 & 0x3ffffff
-    if imm & (1 << 25):
-        imm -= 1 << 26
-    entry = 4 + imm * 4
-    require(64 <= entry < len(kernel), 'Android branch target is outside the original kernel.')
-    require(extent % 4096 == 0 and extent < 0x8000000, 'Unsupported Android extent/alignment.')
+    if not allow_menu:
+        require(kernel[0x300000:0x300008] != b'PIPADIR2' and
+                not any(marker in kernel for marker in
+                        (b'PIPA-EARLY-HALL', b'PIPA-UBOOT-MENU', b'SHENG-EARLY-HALL', b'SHENG-UBOOT-MENU')),
+                'This is already a selector image. Supply the original Android boot.img.')
     return AndroidBoot(original=data, header=data[:page], kernel=kernel,
-        ramdisk=blobs['ramdisk'], version=version, extent=extent, code1=code1,
-        entry=entry, compressed=compressed, page_size=page, header_size=hsize,
+        ramdisk=blobs['ramdisk'], version=version, extent=extent,
+        compressed=compressed, page_size=page, header_size=hsize,
         kernel_offset=page, kernel_storage=blobs['kernel'], second=blobs['second'],
         recovery_dtbo=blobs['recovery_dtbo'], dtb=blobs['dtb'], signature=blobs['signature'],
         sections=sections, kernel_addr=kaddr, ramdisk_addr=raddr, second_addr=saddr,
         tags_addr=tags, dtb_addr=daddr, image_end=offset, trailer=trailer)
 
 
-def repack_android(boot, wrapped_kernel):
+def repack_android(boot, kernel):
     """Return an unsigned RAM-test image, preserving every non-kernel payload.
 
-    The replacement kernel is deliberately stored raw for the ARM64 entry shim.
+    Keep the input kernel storage convention (raw or a single gzip member).
     A v4 GKI signature cannot authenticate modified content: its size is set to
     zero and the old signature omitted. AVB/OEM trailers were rejected by the
     parser. This function makes no signing or bootloader compatibility promise.
     """
     require(isinstance(boot, AndroidBoot), 'Expected a parsed AndroidBoot.')
-    require(64 <= len(wrapped_kernel) <= MAX_KERNEL,
-            'Replacement kernel exceeds supported size.')
-    arm64_image(wrapped_kernel)
-    require(not wrapped_kernel.startswith(b'\x1f\x8b'), 'The wrapper must be a raw ARM64 Image.')
+    require(not kernel.startswith(b'\x1f\x8b'), 'Supply a decoded replacement ARM64 Image.')
+    arm64_image(kernel)
+    stored = gzip.compress(kernel, mtime=0) if boot.compressed else kernel
+    require(len(stored) <= MAX_KERNEL, 'Stored replacement exceeds the kernel size limit.')
     header = bytearray(boot.header)
-    struct.pack_into('<I', header, 8, len(wrapped_kernel))
+    struct.pack_into('<I', header, 8, len(stored))
     if boot.version <= 2:
-        header[576:608] = _legacy_id(wrapped_kernel, boot.ramdisk, boot.second,
+        header[576:608] = _legacy_id(stored, boot.ramdisk, boot.second,
                                     boot.recovery_dtbo, boot.dtb, boot.version)
         if boot.version >= 1:
             recovery_offset = boot.page_size + sum(align(len(part), boot.page_size)
-                for part in (wrapped_kernel, boot.ramdisk, boot.second))
+                for part in (stored, boot.ramdisk, boot.second))
             struct.pack_into('<Q', header, 1636,
                              recovery_offset if boot.recovery_dtbo else 0)
     elif boot.version == 4:
         struct.pack_into('<I', header, 1580, 0)
     out = header
-    for part in (wrapped_kernel, boot.ramdisk, boot.second, boot.recovery_dtbo, boot.dtb):
+    for part in (stored, boot.ramdisk, boot.second, boot.recovery_dtbo, boot.dtb):
         out += part
         out += bytes(-len(out) % boot.page_size)
     require(len(out) <= MAX_BOOT_IMAGE, 'Repacked Android image exceeds size limit.')

@@ -6,7 +6,7 @@
 | --- | --- |
 | Menu artwork and geometry | Host-rendered portrait/landscape preview; framebuffer bounds tested |
 | Android image handling | Bounded parsing/repacking of supported formats; synthetic fixtures |
-| Wrapper and RAM guards | Host validation and actual ARM64 instruction tests |
+| Direct U-Boot entry and RAM layout | Cross-built ARM64 code and synthetic handoff tests |
 | Android / Linux boot | Implemented experimental handoffs; not tested on pipa |
 | Restart / Bootloader / Power off | Source-verified PM8150/PSCI paths; not tested on pipa |
 | Permanent installation | Not supplied |
@@ -15,7 +15,7 @@
 | Linux installation or partitioning | Not supplied |
 | UEFI or EL2 elevation | Not supplied |
 
-The reference Android handoff DTB and RAM plan must match the actual tablet and installed firmware. The wrapper intentionally rejects changed or unsupported layouts. Do not disable a guard just to get a build or boot to proceed.
+The reference Android handoff DTB and RAM plan must match the actual tablet and installed firmware. The build and runtime checks require a compatible memory map. Do not disable a guard just to get a build or boot to proceed.
 
 Synthetic artifacts contain fake operating-system payloads. **Never boot or flash them.** Their addresses and partition capacity exist only for emulator tests and are not pipa recommendations.
 

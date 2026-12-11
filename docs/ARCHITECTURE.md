@@ -1,61 +1,37 @@
 # How the menu works
 
-## One slot, two kernel choices
+## From Xiaomi’s bootloader to the menu
 
-A/B slots select a set of Android boot firmware and partitions. They do not limit a boot image to one possible operating-system entry point. This project builds a combined image containing the original Android kernel, a small entry wrapper, U-Boot, and a FIT payload holding the native Linux kernel and initramfs.
+Xiaomi’s Android bootloader (ABL) selects the A/B slot and loads its boot components. The kernel field of the candidate `boot.img` starts with U-Boot’s ARM64 Image header and reset branch. The stock Android kernel is a separate payload in the same image. Its entry instructions stay exactly as supplied.
 
 ```text
-Xiaomi boot firmware / ABL
-          |
-          v
-Selected slot's combined boot image
-          |
-          v
-ARM64 entry wrapper -> U-Boot menu
-                         |       |
-                     Android    Linux
-                         |       |
-               original kernel  native Linux kernel + initramfs
-               original DTB     Linux DTB + Linux command line
-               Android ramdisk  existing Linux root filesystem
+ABL selects a slot, prepares the Android DT and ramdisk
+  └─ enters U-Boot directly, x0 = address of the live Android DT
+       ├─ Android → stock kernel + ABL’s original DT and ramdisk
+       └─ Linux   → native kernel + Linux initramfs, DT and command line
 ```
 
-The menu itself does not modify GPTs, UFS boot-LUN selection or slot flags. It contains no slot-switch feature. The other slot's contents are outside this build's scope.
+Both menu choices use the slot ABL already selected. Both Android and Linux payloads are already in RAM when the menu starts. ABL owns slot selection, UFS access for the boot images and Android overlay application.
 
-## Entry wrapper
+## What happens to the device tree in x0?
 
-[`menu-entry.S`](../src/wrapper/menu-entry.S) redirects the Android kernel header's branch into the appended wrapper. On entry it restores the original branch and kernel size in RAM. It retains the original entry registers and stack for the Android fallback.
+ABL selects and applies the Android board overlays before handing off. U-Boot saves the address from `x0` as it starts. Its own control tree describes the hardware it needs for the menu. The incoming Android tree occupies separate memory and remains protected alongside the assembled Android ramdisk. The build-time capture is a reference for checking that the live board and memory map match; Android always receives the tree from the current boot. [Upstream ARM64 entry code](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/arch/arm/lib/save_prev_bl_data.c) · [ARM64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html)
 
-[`menu-prepare.c`](../src/wrapper/menu-prepare.c) checks the live Android handoff against the supplied reference, including identity, memory banks and firmware reservations. It verifies the planned regions and preserved Android ramdisk do not overlap. It then prepares a separate U-Boot control device tree. Rejected inputs return through the original Android entry; the wrapper does not attempt to repair device metadata.
+The packager keeps U-Boot’s reset branch in the first bytes of the kernel field. In the decoded Image, a directory at offset `0x300000` identifies the control tree, reference tree, native Linux FIT and original Android kernel by offset and length. This leaves room for U-Boot’s early stack and BSS. The outer ARM64 header declares the complete bundle size and uses the stock kernel’s load offset. Raw and gzip stock images retain their respective outer storage format. [Image builder](../tools/build_menu.py)
 
-Physical addresses are build inputs. The pipa port does not inherit sheng's load addresses or display buffer. [`layout.py`](../tools/layout.py) validates the requested regions before building, and the wrapper repeats important checks at runtime. These checks do not replace a hardware test.
+U-Boot’s [early entry guard](../src/pipa_menu/pipa_entry.S) runs before its initial stack is used. The Qualcomm board setup then [checks the payload directory and ABL handoff](../src/pipa_menu/pipa_direct.c) and prepares the control tree.
+
+The private builder uses the RAM layout supplied for the device. It checks the kernel load addresses, firmware reservations, destinations for the working trees and initramfs, and U-Boot’s relocation arena. The firmware checks the incoming layout again. A handoff that fails those checks must stop before either kernel runs. [Host layout validation](../tools/layout.py)
 
 ## Android choice
 
-[`pipa_android.c`](../src/pipa_menu/pipa_android.c) checks the restored original kernel against its stored SHA-256, retains the Android handoff data and starts that kernel after U-Boot's normal interrupt/cache/device teardown. Android uses the ramdisk and boot configuration prepared by Xiaomi's bootloader, including a ramdisk from `boot.img` where that input format supplies one.
+U-Boot first relocates into its own memory arena. Selecting Android verifies the stored stock kernel and places it back at its intended physical load address. U-Boot then hands control to that kernel with the original Android tree in `x0`. The Android command line, slot metadata, vendor overlays and ramdisk addresses remain the values supplied for this boot. The menu adds no diagnostic properties to that tree. [Android handoff](../src/pipa_menu/pipa_android.c)
 
-The build tools preserve declared Android boot components when repacking supported input formats. Modifying a boot image does **not** preserve its original signature or make it verified by AVB. This project requires an already unlocked bootloader and does not change AVB policy.
-
-This path is designed to preserve Android's firmware environment. It does not prove that DRM, secure keys, root, suspend or every Android driver works on pipa; those require real-device checks.
-
-### The Android image is not inside the device tree
-
-The original Android kernel bytes stay inside the combined `boot.img` and are loaded into RAM by Xiaomi’s bootloader. The wrapper adds **addresses and metadata**, not an image blob, under `/chosen` in U-Boot’s separate control tree:
-
-| Property | Value |
-| --- | --- |
-| `pipa,android-image` | 64-bit RAM address of the original Android kernel |
-| `pipa,android-image-bytes` | Original kernel length |
-| `pipa,android-sha256` | Expected SHA-256 of the restored kernel |
-| `pipa,android-fdt` | 64-bit RAM address of the preserved Android device tree |
-
-Android’s own tree retains the bootloader’s ramdisk/bootconfig information. The control tree’s `linux,initrd-start/end` instead point to the embedded Linux FIT for U-Boot. On Android selection, `pipa_android.c` returns to the preserved Android tree, adding only diagnostic markers to a copy. A DT pointer never copies the kernel into the DT itself.
+The builder preserves the original Android ramdisk in the outer boot image. This lets ABL assemble it with the matching vendor ramdisk as usual. Android’s kernel and the ramdisk bytes are separate from the device tree. Only the kernel field of the boot image is repurposed, with the associated header sizes and checksums updated as required by its format. An existing signature cannot authenticate the rebuilt image. [Android vendor boot layout](https://source.android.com/docs/core/architecture/partitions/vendor-boot-partitions)
 
 ## Linux choice
 
-[`pipa.env`](../configs/pipa.env) loads the Linux command line from the prepared device tree and boots the native FIT payload directly. The kernel, its initramfs and its device tree come from the tester's working Linux installation. Linux's `/init` mounts that installation's existing root filesystem.
-
-There is no additional UEFI stage. The menu does not install Debian, create partitions or supply missing drivers. Updating a kernel means preparing its matching modules/initramfs/DTB and rebuilding the combined image, not merely renaming a file.
+The native Linux kernel and its matching initramfs are stored in a FIT (a U-Boot image container). The Linux command uses the prepared Linux tree and command line supplied from the tester’s working installation. The initramfs then mounts its existing root filesystem. The Linux path is independent of the preserved Android tree and uses no additional UEFI stage. [Linux boot command](../configs/pipa.env)
 
 ## Pipa-specific integration
 
@@ -67,4 +43,4 @@ The platform patch confines U-Boot relocation, heap and stack to a separately va
 
 ## Privilege and virtualization
 
-The wrapper does not elevate the ARM exception level or replace Qualcomm's secure firmware. It accepts only its implemented handoff states and keeps the existing privilege environment. Adding this menu does not grant EL2 access, enable KVM or disable TrustZone.
+The menu runs at the exception level provided by ABL and leaves Qualcomm’s secure firmware in charge. It provides no EL2 or KVM enablement.

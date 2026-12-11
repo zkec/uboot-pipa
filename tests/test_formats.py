@@ -94,7 +94,6 @@ class AndroidFormatTests(unittest.TestCase):
                 self.assertIsInstance(parsed, AndroidBoot)
                 self.assertEqual(parsed.ramdisk, b'ANDROID-RAMDISK')
                 self.assertEqual(parsed.kernel_offset, parsed.page_size)
-                self.assertEqual(parsed.entry, 64)
                 self.assertEqual(repack_android(parsed, parsed.kernel), source)
 
     def test_legacy_page_sizes_and_address_metadata(self):
@@ -125,13 +124,13 @@ class AndroidFormatTests(unittest.TestCase):
             self.assertEqual(result[a:b], original[a:b])
         self.assertNotEqual(result[576:608], original[576:608])
 
-    def test_gzip_kernel_repacked_raw_with_recomputed_id(self):
+    def test_gzip_kernel_repacked_compressed_with_recomputed_id(self):
         source = fixture(2, kernel=gzip.compress(image(), mtime=0))
         parsed = android_boot(source)
         self.assertTrue(parsed.compressed)
         self.assertNotEqual(parsed.kernel_storage, parsed.kernel)
         rebuilt = android_boot(repack_android(parsed, parsed.kernel))
-        self.assertFalse(rebuilt.compressed)
+        self.assertTrue(rebuilt.compressed)
         self.assertEqual(rebuilt.kernel, image())
         self.assertEqual(rebuilt.ramdisk, parsed.ramdisk)
 
@@ -203,13 +202,24 @@ class AndroidFormatTests(unittest.TestCase):
             with self.subTest(size=len(kernel)), self.assertRaisesRegex(Error, '[Aa]ppended|past'):
                 android_boot(fixture(3, kernel=kernel))
 
-    def test_unknown_compression_and_bad_branch_rejected(self):
+    def test_direct_packaging_accepts_untouched_nonbranch_code1(self):
         kernel = bytearray(image())
-        struct.pack_into('<I', kernel, 4, 0)
-        with self.assertRaisesRegex(Error, 'B instruction'):
-            android_boot(fixture(3, kernel=kernel))
+        # A valid entry can branch from code0 and leave a NOP at code1.
+        struct.pack_into('<II', kernel, 0, 0x14000010, 0xd503201f)
+        self.assertEqual(android_boot(fixture(3, kernel=kernel)).kernel, kernel)
+
+    def test_unknown_compression_rejected(self):
         with self.assertRaisesRegex(Error, 'ARM64 Image'):
             android_boot(fixture(3, kernel=b'\x04\x22\x4d\x18'+bytes(100)))
+
+    def test_nested_direct_bundle_rejected_even_when_compressed(self):
+        raw = bytearray(image(0x400000))
+        raw.extend(bytes(0x300000 - len(raw)))
+        raw.extend(b'PIPADIR2')
+        source = fixture(3, kernel=gzip.compress(raw, mtime=0))
+        with self.assertRaisesRegex(Error, 'already a selector'):
+            android_boot(source)
+        self.assertEqual(android_boot(source, allow_menu=True).kernel, raw)
 
     def test_nested_sheng_or_pipa_wrapper_rejected(self):
         for marker in (b'SHENG-UBOOT-MENU', b'PIPA-UBOOT-MENU'):

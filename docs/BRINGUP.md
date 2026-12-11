@@ -42,7 +42,7 @@ Use `sudo` only if the collector reports that `/sys/firmware/fdt` is inaccessibl
 | --- | --- |
 | `schema` | `1` |
 | `device` | `"pipa"` |
-| `android_load` | Actual address where ABL loads the combined Android kernel |
+| `android_load` | Actual destination where ABL loads the direct-entry ARM64 image |
 | `control_dtb` | Separate destination for U-Boot's control DTB |
 | `linux_dtb` | Separate destination for the Linux handoff DTB |
 | `linux_load` | Native Linux kernel destination |
@@ -52,7 +52,7 @@ Use `sudo` only if the collector reports that `/sys/firmware/fdt` is inaccessibl
 
 There is deliberately no real-device example address set. Determine addresses from the same tablet's handoff and a reviewed boot-memory map. They must satisfy the current builder/runtime alignment and size checks, fit reported RAM, avoid firmware reservations, and preserve Android's live FDT and ramdisk. The source checker is the final definition of supported bounds.
 
-Do not copy the synthetic test plan or a sheng plan.
+Use the stock ARM64 kernel’s `text_offset` and its normal physical entry to determine `android_load`. For Linux, verify the actual destination selected by U-Boot’s `booti_setup()`. A kernel that requires the base of RAM has fewer valid placements than a relocatable kernel. The builder checks this before packaging. Synthetic and sheng plans describe different memory maps.
 
 ## 4. Build and inspect a candidate
 
@@ -75,7 +75,7 @@ Review `report.json`, `qa.json` and the image hash together. A passing report re
 
 ## 5. Qualify a temporary boot first
 
-Arrange an observed RAM-only test with a tester who has recovery access. Begin with the menu, display and all three buttons. Test Android and native Linux separately using the same candidate, then check their ordinary device functions and clean restart/shutdown behavior. Preserve logs and exact image hashes. A black screen alone does not identify which boot stage failed.
+Arrange an observed RAM-only test with a tester who has recovery access. First confirm that ABL reached U-Boot’s reset and handed it a valid Android FDT in `x0`. Compare the live board ID, slot information and Android ramdisk range with the baseline. Check the menu, display and all three buttons. Test Android and native Linux separately using the same candidate, then check their ordinary device functions and clean restart/shutdown behavior. Preserve logs and exact image hashes. A black screen alone does not identify which boot stage failed.
 
 Do not use a temporary menu to change slots, alter verification policy or repair GPT metadata. Those are separate operations absent from this port.
 

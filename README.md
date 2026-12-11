@@ -10,7 +10,12 @@ The intended menu keeps the sheng design: a black background, Android head and c
 
 ## How both systems use one slot
 
-Xiaomi's bootloader loads a combined boot image from the selected slot. A small wrapper starts U-Boot and its menu. **Android** returns to the original Android kernel with the bootloader's Android device tree and ramdisk. **Linux** starts the embedded native Linux kernel and initramfs with its own device tree and command line, then mounts the existing Linux installation.
+Xiaomi’s Android bootloader (ABL) loads U-Boot directly from the kernel field of the selected slot’s `boot.img`. ABL supplies the merged Android device tree in ARM64 register `x0` and prepares the Android ramdisk using the matching boot partitions. The menu keeps that live handoff in memory.
+
+- **Android** starts the original Android kernel with ABL’s device tree and assembled ramdisk, including that boot’s slot information.
+- **Linux** starts the native kernel and initramfs with a Linux device tree and command line, then mounts the existing Linux installation.
+
+The builder takes the owner’s stock `boot.img`, Android handoff capture, Linux files and RAM plan. Xiaomi’s bootloader continues to use the original `vendor_boot` and `dtbo` partitions.
 
 Choosing an OS does **not** select another A/B slot. There is no slot-switch command in this port. See [the architecture](docs/ARCHITECTURE.md) for the source paths and handoff details.
 
@@ -34,7 +39,7 @@ python3 tools/build_uboot.py --jobs 4
 make synthetic-check
 ```
 
-**The synthetic check creates fake kernels and device data for the emulator. Never boot or flash its output on a tablet.** It checks the wrapper's code, not pipa hardware compatibility.
+**The synthetic check creates fake kernels and device data for the emulator. Never boot or flash its output on a tablet.** The host checks use the same entry and packaging code as the private-device build.
 
 Host validation is recorded in [VALIDATION.md](docs/VALIDATION.md). It is separate from the hardware qualification still required.
 
@@ -42,8 +47,7 @@ Host validation is recorded in [VALIDATION.md](docs/VALIDATION.md). It is separa
 
 | Path | Purpose |
 | --- | --- |
-| `src/pipa_menu/` | U-Boot menu, original Android handoff and guarded power actions |
-| `src/wrapper/` | ARM64 entry wrapper and RAM/device-tree checks |
+| `src/pipa_menu/` | Direct ARM64 entry, RAM and device-tree checks, menu and OS handoffs |
 | `configs/`, `patches/` | Pinned U-Boot configuration and pipa-specific integration |
 | `assets/` | Shared renderer, Android/Tux artwork and host-generated preview |
 | `tools/` | Host build, input inspection, tests and source packaging |

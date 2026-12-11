@@ -19,7 +19,7 @@ jobs:
           make public-check
           make source-release
 
-  uboot-and-wrapper:
+  uboot-direct-handoff:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -34,7 +34,7 @@ jobs:
             clang lld llvm device-tree-compiler xxd
           python3 -m venv .venv
           .venv/bin/pip install -r requirements-test.txt
-      - name: Build pinned U-Boot and test actual ARM64 wrapper
+      - name: Build pinned U-Boot and exercise the direct ARM64 handoff
         run: |
           make build JOBS=2
           make synthetic-check

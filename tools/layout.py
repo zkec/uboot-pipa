@@ -72,7 +72,7 @@ def initrd_range(props):
     a,b=(struct.unpack('>Q',v)[0] for v in values)
     return interval(a,b-a)
 
-def validate(plan, android_dtb, linux_dtb, sizes):
+def parse_plan(plan):
     require(plan.get('schema')==1 and plan.get('device')=='pipa','Need a schema-1 pipa RAM plan')
     keys=('android_load','control_dtb','linux_dtb','linux_load','linux_initrd','uboot_arena_start','uboot_arena_size')
     require(set(plan)==set(keys)|{'schema','device'},'Unknown or missing RAM-plan field')
@@ -80,6 +80,10 @@ def validate(plan, android_dtb, linux_dtb, sizes):
     require(all(p[k]%4096==0 for k in keys), 'RAM plan must use page-aligned addresses/sizes')
     require(0x8000000<=p['uboot_arena_size']<=0x20000000,'U-Boot needs an isolated arena of 128 MiB to 512 MiB')
     require(p['uboot_arena_start']%0x200000==0 and p['uboot_arena_size']%0x200000==0,'U-Boot arena must be 2 MiB aligned')
+    return p
+
+def validate(plan, android_dtb, linux_dtb, sizes):
+    p = parse_plan(plan)
     ap,banks,ar,_=tree_ranges(android_dtb)
     lp,_,lr,_=tree_ranges(linux_dtb,native=True)
     require(b'xiaomi,pipa' in lp.get(('/','compatible'),b'').split(b'\0'), 'Native DTB is not pipa')
@@ -91,7 +95,7 @@ def validate(plan, android_dtb, linux_dtb, sizes):
         require(any(props.get((path,'reg'))==struct.pack('>QQ',*FB) for path in paths),'Missing identified pipa splash reservation')
         require(not any(r!=FB and overlaps(r,FB) for r in reservations),'Framebuffer overlaps another firmware reservation')
     regions={
-        'combined Android kernel':interval(p['android_load'],sizes['wrapped']),
+        'direct U-Boot image':interval(p['android_load'],sizes['wrapped']),
         'control DTB':interval(p['control_dtb'],DT_BYTES),
         'Linux DTB':interval(p['linux_dtb'],DT_BYTES),
         'Linux kernel':interval(p['linux_load'],sizes['linux']),
@@ -107,6 +111,6 @@ def validate(plan, android_dtb, linux_dtb, sizes):
         require(contained(initrd,banks),'Android initrd is not in RAM')
         require(not overlaps(initrd,FB),'Framebuffer overlaps Android ramdisk')
         require(not any(overlaps(initrd,r) for r in regions.values()),'Planned write overlaps Android ramdisk/bootconfig')
-    require(p['android_load']<0x100000000 and p['android_load']+sizes['wrapped']<=0x100000000,'Initial wrapper must be below 4 GiB')
+    require(p['android_load']<0x100000000 and p['android_load']+sizes['wrapped']<=0x100000000,'Direct boot image must be below 4 GiB')
     p['linux_capacity']=sizes['linux'];p['initrd_capacity']=sizes['initrd']
     return p

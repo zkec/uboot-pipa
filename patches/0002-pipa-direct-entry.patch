@@ -1,0 +1,63 @@
+--- a/arch/arm/mach-snapdragon/Kconfig
++++ b/arch/arm/mach-snapdragon/Kconfig
+@@ -1,4 +1,10 @@
+ if ARCH_SNAPDRAGON
++
++config PIPA_DIRECT_MENU
++	bool "Direct Xiaomi pipa Android/Linux handoff"
++	depends on ARM64
++	help
++	  Accept the PIPADIR2 payload generated for a specific stock handoff.
+ 
+ config SYS_SOC
+ 	default "snapdragon"
+--- a/arch/arm/cpu/armv8/start.S
++++ b/arch/arm/cpu/armv8/start.S
+@@ -53,6 +53,9 @@
+ 	.quad	__bss_end - _start
+ 
+ reset:
++#ifdef CONFIG_PIPA_DIRECT_MENU
++	b	pipa_entry_guard
++#endif
+ 	/* Allow the board to save important registers */
+ 	b	save_boot_params
+ .globl	save_boot_params_ret
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -242,6 +242,22 @@
+ 	bool internal_valid, external_valid;
+ 	int ret = -ENODATA;
+ 
++#ifdef CONFIG_PIPA_DIRECT_MENU
++	/* U-Boot is the native kernel-field executable loaded by ABL. Its
++	 * saved x0 is the actual Android tree. Select a separate board tree
++	 * only after all payload and relocation ranges have been checked.
++	 */
++	extern void *pipa_prepare_fdt(const void *original, uintptr_t base);
++	uintptr_t image_base;
++
++	asm("adrp %0, _start\n\tadd %0, %0, :lo12:_start" : "=r"(image_base));
++	*fdtp = pipa_prepare_fdt((void *)get_prev_bl_fdt_addr(), image_base);
++	if (!*fdtp || qcom_parse_memory(*fdtp))
++		return -EINVAL;
++	qcom_boot_source = QCOM_BOOT_SOURCE_ANDROID;
++	qcom_psci_fixup(*fdtp);
++	return 0;
++#endif
+ 	internal_fdt = (struct fdt_header *)*fdtp;
+ 	external_fdt = (struct fdt_header *)get_prev_bl_fdt_addr();
+ 	external_valid = external_fdt && !fdt_check_header(external_fdt);
+@@ -589,6 +605,12 @@
+ 		memcpy((void *)(uintptr_t)target, fdt_blob, fdt_totalsize(fdt_blob));
+ 		if (env_set_hex("fdt_addr_r", target))
+ 			return -EINVAL;
++#ifdef CONFIG_PIPA_DIRECT_MENU
++		dest = fdt_getprop(fdt_blob, chosen, "pipa,linux-fit", &length);
++		if (!dest || length != 8 ||
++		    env_set_hex("pipa_linux_fit", get_unaligned_be64(dest)))
++			return -EINVAL;
++#endif
+ 		configure_env();
+ 		qcom_show_boot_source();
+ 		return 0;

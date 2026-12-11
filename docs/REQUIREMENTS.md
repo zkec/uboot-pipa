@@ -17,7 +17,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements-test.txt
 ```
 
-Unicorn is used to execute the actual wrapper's ARM64 instructions in host tests. It does not emulate the complete Xiaomi tablet. U-Boot's host `mkimage` and `dtc` tools are built with the pinned U-Boot source.
+The host tests use Unicorn to execute ARM64 instructions from the built candidate. A real pipa is needed to verify how Xiaomi’s firmware loads it and to exercise the display, buttons and operating systems. U-Boot's host `mkimage` and `dtc` tools are built with the pinned U-Boot source.
 
 Optional artwork regeneration uses Pillow, `rsvg-convert` and a font. The checked-in artwork already builds without these packages. The preview program writes PPM images using only a host C compiler.
 

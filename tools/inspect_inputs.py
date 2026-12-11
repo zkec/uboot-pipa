@@ -38,7 +38,7 @@ def describe_android(data):
         'page_bytes': boot.page_size, 'kernel_offset': boot.kernel_offset,
         'kernel_is_gzip': boot.compressed,
         'decoded_kernel_bytes': len(boot.kernel), 'kernel_image_extent': boot.extent,
-        'kernel_entry_offset': boot.entry, 'sections': boot.sections,
+        'kernel_entry_offset': 0, 'sections': boot.sections,
         'embedded_ramdisk': bool(boot.ramdisk),
         'declared_gki_signature_will_be_removed': bool(boot.signature),
         'zero_partition_suffix_bytes': len(boot.trailer),

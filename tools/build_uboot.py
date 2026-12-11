@@ -10,6 +10,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import subprocess
 from common import ROOT, require, run, save_json, digest
 
@@ -19,6 +20,32 @@ FORBIDDEN = ('EFI_LOADER', 'FASTBOOT', 'FASTBOOT_FLASH', 'USB', 'USB_GADGET',
              'CMD_USB_MASS_STORAGE', 'ENV_IS_IN_MMC', 'ENV_IS_IN_FLASH',
              'ENV_IS_IN_SPI_FLASH', 'ENV_IS_IN_FAT', 'ENV_IS_IN_EXT4',
              'FAT_WRITE', 'EXT4_WRITE', 'ARMV8_SWITCH_TO_EL1')
+
+
+def apply_series(source, patches):
+    """Reproduce the series from pristine pinned files, including upgrade builds."""
+    paths = sorted({line[6:] for patch in patches for line in patch.read_text().splitlines()
+                    if line.startswith('+++ b/')})
+    with tempfile.TemporaryDirectory() as temp:
+        tree = Path(temp)
+        versions = {}
+        for name in paths:
+            path = tree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = subprocess.check_output(['git', '-C', source, 'show', COMMIT + ':' + name])
+            path.write_bytes(data)
+            versions[name] = {data}
+        for patch in patches:
+            run(['git', 'apply', patch], cwd=tree)
+            for name in paths:
+                versions[name].add((tree / name).read_bytes())
+        for name in paths:
+            require((source / name).read_bytes() in versions[name],
+                    'Unexpected edits in the isolated U-Boot checkout: ' + name)
+        for name in paths:
+            data = (tree / name).read_bytes()
+            if (source / name).read_bytes() != data:
+                (source / name).write_bytes(data)
 
 
 def main(a):
@@ -38,17 +65,12 @@ def main(a):
                  a.repository, source], timeout=600)
     require(run(['git', '-C', source, 'rev-parse', 'HEAD']).strip() == COMMIT,
             'Wrong U-Boot revision')
-    patch = ROOT / 'patches/0001-pipa-platform.patch'
-    inputs = [patch, ROOT / 'configs/pipa.config', ROOT / 'configs/pipa.env',
+    patches = sorted((ROOT / 'patches').glob('*.patch'))
+    inputs = [*patches, ROOT / 'configs/pipa.config', ROOT / 'configs/pipa.env',
               *sorted((ROOT / 'src/pipa_menu').glob('*')), ROOT / 'assets/menu-art.h',
               ROOT / 'assets/menu-render.h']
     expected_sources = {str(p.relative_to(ROOT)): digest(p) for p in inputs if p.is_file()}
-    check = subprocess.run(['git', '-C', str(source), 'apply', '--check', str(patch)],
-                           capture_output=True)
-    if check.returncode == 0:
-        run(['git', '-C', source, 'apply', patch])
-    else:
-        run(['git', '-C', source, 'apply', '--reverse', '--check', patch])
+    apply_series(source, patches)
     for f in (ROOT / 'src/pipa_menu').glob('*'):
         if f.is_file():
             shutil.copy2(f, source / 'cmd' / f.name)
@@ -59,10 +81,14 @@ def main(a):
     makefile = source / 'cmd/Makefile'
     text = makefile.read_text()
     anchor = '# PIPA-BOOT-MENU-BEGIN\n'
-    if anchor not in text:
-        makefile.write_text(text + '\n' + anchor +
-                           'obj-y += pipa_android.o pipa_menu.o pipa_power.o\n' +
-                           '# PIPA-BOOT-MENU-END\n')
+    end_marker = '# PIPA-BOOT-MENU-END\n'
+    additions = anchor + 'obj-y += pipa_android.o pipa_menu.o pipa_power.o pipa_direct.o pipa_entry.o\n' + end_marker
+    if anchor in text:
+        head, tail = text.split(anchor, 1)
+        _, tail = tail.split(end_marker, 1)
+        makefile.write_text(head + additions + tail)
+    else:
+        makefile.write_text(text + '\n' + additions)
     shutil.copy2(ROOT / 'configs/pipa.env', source / 'board/qualcomm/pipa-test.env')
     # Always apply the repository's config, including when rebuilding.
     shutil.copy2(ROOT / 'configs/pipa.config', out / '.config')
@@ -74,7 +100,7 @@ def main(a):
         require('CONFIG_' + name + '=y' not in config,
                 'Unexpected enabled firmware/storage feature: ' + name)
     for name in ('ENV_IS_NOWHERE', 'CLK_QCOM_SM8250', 'PINCTRL_QCOM_SM8250',
-                 'BUTTON_GPIO', 'BUTTON_QCOM_PMIC', 'QCOM_PMIC_GPIO', 'VIDEO_SIMPLE'):
+                 'PIPA_DIRECT_MENU', 'SAVE_PREV_BL_FDT_ADDR', 'BUTTON_GPIO', 'BUTTON_QCOM_PMIC', 'QCOM_PMIC_GPIO', 'VIDEO_SIMPLE'):
         require('CONFIG_' + name + '=y' in config, 'Required feature missing: ' + name)
     require('CONFIG_DEFAULT_DEVICE_TREE="qcom/sm8250-xiaomi-pipa"' in config,
             'Wrong default device tree')
@@ -85,9 +111,9 @@ def main(a):
     save_json(out / 'build-manifest.json', {
         'device': 'pipa', 'commit': COMMIT, 'slot_switch': False,
         'experimental': True, 'hardware_tested': False,
-        'pipa_runtime_mmu_disabled': True,
+        'pipa_runtime_mmu_disabled': True, 'direct_bundle_version': 2,
         'u_boot_sha256': digest(out / 'u-boot-nodtb.bin'),
-        'patch_sha256': digest(patch), 'config_sha256': digest(out / '.config'),
+        'patches_sha256': {p.name: digest(p) for p in patches}, 'config_sha256': digest(out / '.config'),
         'source_hashes': expected_sources,
     })
     print('Built experimental, hardware-untested', out / 'u-boot-nodtb.bin')

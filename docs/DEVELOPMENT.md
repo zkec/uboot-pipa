@@ -10,7 +10,7 @@ python3 tools/build_uboot.py --jobs 4
 make synthetic-check
 ```
 
-`build_uboot.py` checks out upstream U-Boot `v2026.10` at commit `5508406582f6f7120dce0c4b3059819a41788db2`, applies the pipa patches and configuration, copies the menu sources, and builds in `.build/`. It records the source/configuration hashes in `.build/u-boot/build-manifest.json`.
+`build_uboot.py` checks out upstream U-Boot `v2026.10` at commit `5508406582f6f7120dce0c4b3059819a41788db2`, applies the pipa patches and configuration, copies the menu sources, and builds in `.build/`. It records the source/configuration hashes in `.build/u-boot-esp/build-manifest.json`.
 
 An existing local U-Boot Git repository containing that commit can be used without changing its working tree:
 
@@ -20,9 +20,19 @@ python3 tools/build_uboot.py --source /path/to/u-boot --jobs 4
 
 The source option shares local Git objects into the isolated `.build/` checkout. Keep the original object store available while using that build directory.
 
-`make test` runs standard-library Python and native C tests. `make synthetic-check` generates fake Android/Linux inputs, builds a combined image and exercises the compiled direct-entry code in Unicorn. Both are host tests. **Never send synthetic images to a tablet.** These checks do not emulate Qualcomm secure firmware, ABL, the display controller or a complete Android/Linux boot.
+`make test` runs standard-library Python and native C tests. `make synthetic-check` generates a synthetic Android image and a board description, builds an ESP menu image and exercises compiled ARM64 entry, ESP selection and Android handoff routines in Unicorn. Both are host tests. **Never send synthetic images to a tablet.** These checks do not emulate Qualcomm secure firmware, ABL, the display controller or a complete Android/Linux boot.
 
 For a new candidate, always use a fresh output directory. Repeat the synthetic check with `make synthetic-check FIXTURE_DIR=.build/synthetic-2 SYNTHETIC_OUT=.build/synthetic-menu-2` to preserve previous output. The build tools never flash an image or reboot a device.
+
+## Run real ARM64 GRUB in QEMU
+
+Once the cross-build is available, run the following to boot two distinguishable GRUB applications. It uses the same ESP boot function and a fresh virtual disk. QEMU supplies the board DT and a virtio controller to access that disk.
+
+```sh
+python3 tools/test_esp_qemu.py --jobs 4
+```
+
+The test needs `qemu-system-aarch64`, `sfdisk`, `mkfs.fat`, Mtools and `grub-mkimage` with matching ARM64 EFI modules. If the modules are elsewhere, pass `--grub-modules /path/to/arm64-efi`. The separate [NVRAM test instructions](ESP-VARIABLES.md) exercise U-Boot’s variable store across cold starts.
 
 ## Renderer and artwork
 
@@ -51,7 +61,7 @@ make public-check
 make source-release
 ```
 
-The release tool produces `dist/uboot-pipa-source.zip` with a SHA-256 manifest. It includes source, documentation and artwork. It excludes `.git`, private input data, virtual environments, build output and the release directory itself. The checker rejects recognized firmware/executable payloads, key material, local home paths and private LAN addresses in the public file set.
+The release tool produces `dist/uboot-pipa-esp-source.zip` with a SHA-256 manifest. It includes source, documentation and artwork. It excludes `.git`, private input data, virtual environments, build output and the release directory itself. The checker rejects recognized firmware/executable payloads, key material, local home paths and private LAN addresses in the public file set.
 
 Review `git diff` and the archive contents before publishing. Keep `private/` and `.build/` ignored. Do not publish device captures or an entire working development directory.
 

@@ -1,0 +1,47 @@
+--- a/lib/efi_loader/efi_setup.c
++++ b/lib/efi_loader/efi_setup.c
+@@ -243,6 +243,13 @@
+ 	if (efi_obj_list_initialized != OBJ_LIST_NOT_INITIALIZED)
+ 		return efi_obj_list_initialized;
+ 
++	/* The pipa ESP command validates UFS, GPT type and FAT before
++	 * binding the variable store. An early EFI caller must not pick a
++	 * different partition or prevent a later explicit retry. */
++	if (IS_ENABLED(CONFIG_PIPA_ESP_MENU) &&
++	    efi_system_partition.uclass_id == UCLASS_INVALID)
++		return EFI_NOT_READY;
++
+ 	/* Set up console modes */
+ 	efi_setup_console_size();
+ 
+@@ -259,7 +266,7 @@
+ 	if (ret != EFI_SUCCESS)
+ 		goto out;
+ 
+-	if (IS_ENABLED(CONFIG_CMD_BOOTEFI_BOOTMGR)) {
++	if (IS_ENABLED(CONFIG_CMD_BOOTEFI_BOOTMGR) && !IS_ENABLED(CONFIG_PIPA_ESP_MENU)) {
+ 		/* update boot option after variable service initialized */
+ 		ret = efi_bootmgr_update_media_device_boot_option();
+ 		if (ret != EFI_SUCCESS)
+--- a/lib/efi_loader/efi_disk.c
++++ b/lib/efi_loader/efi_disk.c
+@@ -570,7 +570,8 @@
+ 		  diskobj->media.last_block);
+ 
+ 	/* Store first EFI system partition */
+-	if (part && efi_system_partition.uclass_id == UCLASS_INVALID) {
++	if (!IS_ENABLED(CONFIG_PIPA_ESP_MENU) && part &&
++	    efi_system_partition.uclass_id == UCLASS_INVALID) {
+ 		if (part_info &&
+ 		    part_info->bootable & PART_EFI_SYSTEM_PARTITION) {
+ 			efi_system_partition.uclass_id = desc->uclass_id;
+@@ -731,7 +732,8 @@
+ 	}
+ 
+ 	/* only do the boot option management when UEFI sub-system is initialized */
+-	if (IS_ENABLED(CONFIG_CMD_BOOTEFI_BOOTMGR) && efi_obj_list_initialized == EFI_SUCCESS) {
++	if (IS_ENABLED(CONFIG_CMD_BOOTEFI_BOOTMGR) && !IS_ENABLED(CONFIG_PIPA_ESP_MENU) &&
++	    efi_obj_list_initialized == EFI_SUCCESS) {
+ 		ret = efi_bootmgr_update_media_device_boot_option();
+ 		if (ret != EFI_SUCCESS)
+ 			return -1;

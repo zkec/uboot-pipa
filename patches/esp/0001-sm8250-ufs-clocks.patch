@@ -1,0 +1,201 @@
+Subject: [PATCH] Match the SM8250 UFS reference and UniPro clocks to the board
+
+The pipa upstream DT supplies ref, ref_aux and qref. Enable its third
+clock, retaining the original error if acquisition fails. SM8250 GCC
+clock encodings and the qref gate follow Linux v6.18 gcc-sm8250.c:
+https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/gcc-sm8250.c
+
+Use the UniPro rate that ABL already selected for the SM8250 UFS
+controller. The upstream fallback assumes 150 MHz while the previous
+SM8250 set_rate operation leaves this clock untouched. Unknown
+encodings stop the ESP path instead of applying guessed timing.
+
+--- a/drivers/clk/qcom/clock-qcom.c
++++ b/drivers/clk/qcom/clock-qcom.c
+@@ -240,6 +240,13 @@
+ 	priv->data = data;
+ 
+ 	return 0;
++}
++
++static ulong msm_clk_get_rate(struct clk *clk)
++{
++	const struct msm_clk_data *data = (const void *)dev_get_driver_data(clk->dev);
++
++	return data->get_rate ? data->get_rate(clk) : -ENOSYS;
+ }
+ 
+ static ulong msm_clk_set_rate(struct clk *clk, ulong rate)
+@@ -378,6 +385,7 @@
+ }
+ 
+ static struct clk_ops msm_clk_ops = {
++	.get_rate = msm_clk_get_rate,
+ 	.set_rate = msm_clk_set_rate,
+ 	.enable = msm_clk_enable,
+ #if IS_ENABLED(CONFIG_CMD_CLK)
+--- a/drivers/clk/qcom/clock-qcom.h
++++ b/drivers/clk/qcom/clock-qcom.h
+@@ -95,6 +95,7 @@
+ 	const char * const		*dbg_rcg_names;
+ 
+ 	int (*enable)(struct clk *clk);
++	unsigned long (*get_rate)(struct clk *clk);
+ 	unsigned long (*set_rate)(struct clk *clk, unsigned long rate);
+ };
+ 
+--- a/drivers/clk/qcom/clock-sm8250.c
++++ b/drivers/clk/qcom/clock-sm8250.c
+@@ -17,6 +17,7 @@
+ 
+ #define GCC_SE12_UART_RCG_REG 0x184D0
+ #define GCC_SDCC2_APPS_CLK_SRC_REG 0x1400c
++#define GCC_UFS_PHY_UNIPRO_CORE_CMD_RCGR 0x77084
+ 
+ #define APCS_GPLL9_STATUS 0x1c000
+ #define APCS_GPLLX_ENA_REG 0x52018
+@@ -53,6 +54,32 @@
+ 	.ena_vote = APCS_GPLLX_ENA_REG,
+ 	.vote_bit = BIT(9),
+ };
++
++/* These are the SM8250 UniPro RCG source and half-divider encodings.
++ * ABL has already selected a valid OPP for internal storage. Keep its
++ * clock and voltage vote and tell the UFS timing code the running rate.
++ */
++static ulong sm8250_get_rate(struct clk *clk)
++{
++	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
++	u32 cfg;
++
++	if (clk->id != GCC_UFS_PHY_UNIPRO_CORE_CLK)
++		return -ENOSYS;
++	cfg = readl(priv->base + GCC_UFS_PHY_UNIPRO_CORE_CMD_RCGR + RCG_CFG_REG);
++	switch (cfg & (CFG_CLK_SRC_MASK | GENMASK(4, 0))) {
++	case CFG_CLK_SRC_GPLL0_EVEN | 15: /* 300 MHz / 8 */
++		return 37500000;
++	case CFG_CLK_SRC_GPLL0_EVEN | 7: /* 300 MHz / 4 */
++		return 75000000;
++	case CFG_CLK_SRC_GPLL0 | 7: /* 600 MHz / 4 */
++		return 150000000;
++	case CFG_CLK_SRC_GPLL0 | 3: /* 600 MHz / 2 */
++		return 300000000;
++	default:
++		return -ERANGE;
++	}
++}
+ 
+ static ulong sm8250_set_rate(struct clk *clk, ulong rate)
+ {
+@@ -137,6 +164,7 @@
+ 	GATE_CLK(GCC_SDCC2_APPS_CLK, 0x14004, 0x00000001),
+ 	GATE_CLK(GCC_SDCC4_AHB_CLK, 0x16008, 0x00000001),
+ 	GATE_CLK(GCC_SDCC4_APPS_CLK, 0x16004, 0x00000001),
++	GATE_CLK_POLLED(GCC_UFS_1X_CLKREF_EN, 0x8c000, BIT(0), 0x8c000),
+ 	GATE_CLK(GCC_UFS_CARD_AHB_CLK, 0x75018, 0x00000001),
+ 	GATE_CLK(GCC_UFS_CARD_AXI_CLK, 0x75010, 0x00000001),
+ 	GATE_CLK(GCC_UFS_CARD_ICE_CORE_CLK, 0x75064, 0x00000001),
+@@ -364,6 +392,7 @@
+ 	.num_power_domains = ARRAY_SIZE(sm8250_gdscs),
+ 
+ 	.enable = sm8250_enable,
++	.get_rate = sm8250_get_rate,
+ 	.set_rate = sm8250_set_rate,
+ 
+ 	.dbg_pll_addrs = sm8250_gpll_addrs,
+--- a/drivers/phy/qcom/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
+@@ -1011,7 +1011,10 @@
+ 	"ref", "ref_aux",
+ };
+ 
+-/* the primary usb3 phy on sm8250 doesn't have a ref clock */
++static const char * const sm8250_ufs_phy_clk_l[] = {
++	"ref", "ref_aux", "qref",
++};
++
+ static const char * const sm8450_ufs_phy_clk_l[] = {
+ 	"qref", "ref", "ref_aux",
+ };
+@@ -1192,8 +1195,8 @@
+ 		.pcs		= sm8150_ufsphy_hs_g4_pcs,
+ 		.pcs_num	= ARRAY_SIZE(sm8150_ufsphy_hs_g4_pcs),
+ 	},
+-	.clk_list		= sdm845_ufs_phy_clk_l,
+-	.num_clks		= ARRAY_SIZE(sdm845_ufs_phy_clk_l),
++	.clk_list		= sm8250_ufs_phy_clk_l,
++	.num_clks		= ARRAY_SIZE(sm8250_ufs_phy_clk_l),
+ 	.vreg_list		= qmp_ufs_vreg_l,
+ 	.num_vregs		= ARRAY_SIZE(qmp_ufs_vreg_l),
+ 	.reset_list		= qmp_ufs_reset_l,
+@@ -1566,8 +1569,7 @@
+ 	return 0;
+ 
+ clk_get_err:
+-	ret = clk_release_all(qmp->clks, qmp->clk_count);
+-	if (ret)
++	if (clk_release_all(qmp->clks, qmp->clk_count))
+ 		dev_warn(dev, "failed to disable all clocks\n");
+ 
+ 	return ret;
+--- a/drivers/ufs/ufs-qcom.c
++++ b/drivers/ufs/ufs-qcom.c
+@@ -421,8 +421,7 @@
+ 	u32 cycles_in_1us;
+ 	int err;
+ 
+-	cycles_in_1us = ceil(ufs_qcom_get_core_clk_unipro_max_freq(hba),
+-			     (1000 * 1000));
++	cycles_in_1us = ceil(priv->unipro_rate, (1000 * 1000));
+ 	err = ufshcd_dme_get(hba,
+ 			     UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL),
+ 			     &core_clk_ctrl_reg);
+@@ -549,14 +548,10 @@
+ 	struct ufs_qcom_priv *priv = dev_get_priv(hba->dev);
+ 	struct udevice *dev = hba->dev;
+ 	struct clk clk;
+-	u32 max_freq;
+ 	long rate;
+ 	int err;
+ 
+ 	priv->hba = hba;
+-
+-	/* Get maximum frequency for core_clk_unipro from device tree */
+-	max_freq = ufs_qcom_get_core_clk_unipro_max_freq(hba);
+ 
+ 	/* Get and configure core_clk_unipro */
+ 	err = clk_get_by_name(dev, "core_clk_unipro", &clk);
+@@ -565,10 +560,19 @@
+ 		return err;
+ 	}
+ 
+-	rate = clk_set_rate(&clk, max_freq);
+-	if (rate < 0) {
+-		dev_err(dev, "Failed to set core_clk_unipro rate to %u Hz: %ld\n",
+-			max_freq, rate);
++	if (device_is_compatible(dev, "qcom,sm8250-ufshc")) {
++		rate = clk_get_rate(&clk);
++		if (rate <= 0 || rate > U32_MAX) {
++			dev_err(dev, "Unknown inherited UniPro clock: %ld\n", rate);
++			return -ERANGE;
++		}
++		priv->unipro_rate = rate;
++	} else {
++		priv->unipro_rate = ufs_qcom_get_core_clk_unipro_max_freq(hba);
++		rate = clk_set_rate(&clk, priv->unipro_rate);
++		if (rate < 0)
++			dev_err(dev, "Failed to set core_clk_unipro rate to %u Hz: %ld\n",
++				priv->unipro_rate, rate);
+ 	}
+ 
+ 	/* Get all clocks */
+--- a/drivers/ufs/ufs-qcom.h
++++ b/drivers/ufs/ufs-qcom.h
+@@ -132,6 +132,7 @@
+ 	struct ufs_hba *hba;
+ 
+ 	struct clk_bulk clks;
++	u32 unipro_rate;
+ 	bool is_clks_enabled;
+ 
+ 	struct ufs_hw_version hw_ver;

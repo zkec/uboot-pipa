@@ -1,13 +1,18 @@
 --- a/arch/arm/mach-snapdragon/Kconfig
 +++ b/arch/arm/mach-snapdragon/Kconfig
-@@ -1,4 +1,10 @@
+@@ -1,4 +1,15 @@
  if ARCH_SNAPDRAGON
 +
 +config PIPA_DIRECT_MENU
 +	bool "Direct Xiaomi pipa Android/Linux handoff"
 +	depends on ARM64
 +	help
-+	  Accept the PIPADIR2 payload generated for a specific stock handoff.
++	  Validate the Android handoff and the pipa image directory.
++
++config PIPA_ESP_MENU
++	bool "Boot the pipa internal EFI System Partition"
++	depends on PIPA_DIRECT_MENU
++	select LMB_ARCH_MEM_MAP
  
  config SYS_SOC
  	default "snapdragon"
@@ -48,16 +53,3 @@
  	internal_fdt = (struct fdt_header *)*fdtp;
  	external_fdt = (struct fdt_header *)get_prev_bl_fdt_addr();
  	external_valid = external_fdt && !fdt_check_header(external_fdt);
-@@ -589,6 +605,12 @@
- 		memcpy((void *)(uintptr_t)target, fdt_blob, fdt_totalsize(fdt_blob));
- 		if (env_set_hex("fdt_addr_r", target))
- 			return -EINVAL;
-+#ifdef CONFIG_PIPA_DIRECT_MENU
-+		dest = fdt_getprop(fdt_blob, chosen, "pipa,linux-fit", &length);
-+		if (!dest || length != 8 ||
-+		    env_set_hex("pipa_linux_fit", get_unaligned_be64(dest)))
-+			return -EINVAL;
-+#endif
- 		configure_env();
- 		qcom_show_boot_source();
- 		return 0;

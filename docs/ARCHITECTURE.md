@@ -8,20 +8,20 @@ Xiaomi’s Android bootloader (ABL) selects the A/B slot and loads its boot comp
 ABL selects a slot, prepares the Android DT and ramdisk
   └─ enters U-Boot directly, x0 = address of the live Android DT
        ├─ Android → stock kernel + ABL’s original DT and ramdisk
-       └─ Linux   → native kernel + Linux initramfs, DT and command line
+       └─ Linux   → internal UFS → GPT/FAT ESP → AArch64 EFI loader → Linux
 ```
 
-Both menu choices use the slot ABL already selected. Both Android and Linux payloads are already in RAM when the menu starts. ABL owns slot selection, UFS access for the boot images and Android overlay application.
+Both menu choices use the slot ABL already selected. The Android payload is already in RAM when the menu starts. U-Boot accesses UFS for the EFI choice. ABL selects the slot and applies the Android overlays.
 
 ## What happens to the device tree in x0?
 
 ABL selects and applies the Android board overlays before handing off. U-Boot saves the address from `x0` as it starts. Its own control tree describes the hardware it needs for the menu. The incoming Android tree occupies separate memory and remains protected alongside the assembled Android ramdisk. The build-time capture is a reference for checking that the live board and memory map match; Android always receives the tree from the current boot. [Upstream ARM64 entry code](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/arch/arm/lib/save_prev_bl_data.c) · [ARM64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html)
 
-The packager keeps U-Boot’s reset branch in the first bytes of the kernel field. In the decoded Image, a directory at offset `0x300000` identifies the control tree, reference tree, native Linux FIT and original Android kernel by offset and length. This leaves room for U-Boot’s early stack and BSS. The outer ARM64 header declares the complete bundle size and uses the stock kernel’s load offset. Raw and gzip stock images retain their respective outer storage format. [Image builder](../tools/build_menu.py)
+The packager keeps U-Boot’s reset branch in the first bytes of the kernel field. In the decoded Image, a directory at offset `0x300000` identifies the control tree, reference tree and original Android kernel by offset and length. This leaves room for U-Boot’s early stack and BSS. The outer ARM64 header declares the complete bundle size and uses the stock kernel’s load offset. Raw and gzip stock images retain their respective outer storage format. [Image builder](../tools/build_menu.py)
 
 U-Boot’s [early entry guard](../src/pipa_menu/pipa_entry.S) runs before its initial stack is used. The Qualcomm board setup then [checks the payload directory and ABL handoff](../src/pipa_menu/pipa_direct.c) and prepares the control tree.
 
-The private builder uses the RAM layout supplied for the device. It checks the kernel load addresses, firmware reservations, destinations for the working trees and initramfs, and U-Boot’s relocation arena. The firmware checks the incoming layout again. A handoff that fails those checks must stop before either kernel runs. [Host layout validation](../tools/layout.py)
+The private builder uses the RAM layout supplied for the device. It checks the Android load address, firmware reservations, destinations for the working trees, and U-Boot’s relocation arena. The firmware checks the incoming layout again. A handoff that fails those checks must stop before either kernel runs. [Host layout validation](../tools/layout.py)
 
 ## Android choice
 
@@ -31,7 +31,11 @@ The builder preserves the original Android ramdisk in the outer boot image. This
 
 ## Linux choice
 
-The native Linux kernel and its matching initramfs are stored in a FIT (a U-Boot image container). The Linux command uses the prepared Linux tree and command line supplied from the tester’s working installation. The initramfs then mounts its existing root filesystem. The Linux path is independent of the preserved Android tree and uses no additional UEFI stage. [Linux boot command](../configs/pipa.env)
+Selecting Linux runs `pipa_esp`. It enumerates UFS through the SCSI block layer, looks for a single partition with the GPT ESP type GUID, and checks that its FAT filesystem is readable. This permits different UFS LUNs and partition numbers. Missing or ambiguous media returns control to the menu. [ESP command](../src/pipa_menu/pipa_esp.c)
+
+U-Boot binds its EFI variable file to the selected partition. The boot manager tries a one-shot `BootNext` entry, then `BootOrder`. If it cannot load an entry, it loads the AArch64 default file from this partition using its full EFI device path. A loader that has already started may return to the menu. U-Boot gives the loader an OS copy of the pipa board tree, with its private properties and Android boot arguments removed. [Variable storage](ESP-VARIABLES.md)
+
+The EFI allocator excludes firmware reservations and the live Android buffers so an EFI application can return and the user can still select Android. [EFI memory map](../src/pipa_menu/pipa_esp_memory.c)
 
 ## Pipa-specific integration
 
@@ -39,7 +43,7 @@ The pinned upstream device tree describes an **1800 × 2880** portrait framebuff
 
 [`pipa-reboot-policy.h`](../src/pipa_menu/pipa-reboot-policy.h) resolves only the source-verified pipa PM8150 PON path for a bootloader restart request. The sheng PM8550 SDAM register is not used. [`pipa_power.c`](../src/pipa_menu/pipa_power.c) checks reads/writes and requests reset or power-off through PSCI. These actions remain hardware-untested.
 
-The platform patch confines U-Boot relocation, heap and stack to a separately validated RAM arena. Initial bring-up leaves data caching and the MMU disabled instead of using a broad speculative mapping of Qualcomm memory. That conservative path may be slow and still needs hardware qualification.
+The platform patch confines U-Boot relocation, heap and stack to a separately validated RAM arena. The ABL entry guard checks the initial CPU state. AArch64 EFI requires an identity map and enabled instruction and data caches when it calls a loader. The ESP version builds that map for the board, keeping firmware carveouts out of normal cacheable RAM. [UEFI AArch64 boot services requirements](https://uefi.org/specs/UEFI/2.11/02_Overview.html#aarch64-platforms)
 
 ## Privilege and virtualization
 

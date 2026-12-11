@@ -1,0 +1,55 @@
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -704,6 +704,9 @@
+ 
+ u64 get_page_table_size(void)
+ {
++	/* Space for primary and emergency sparse identity maps. */
++	if (IS_ENABLED(CONFIG_PIPA_ESP_MENU))
++		return SZ_8M;
+ 	return SZ_1M;
+ }
+ 
+@@ -808,6 +811,14 @@
+ 	u64 pt_size;
+ 	ulong carveout_start;
+ 
++#ifdef CONFIG_PIPA_ESP_MENU
++	/* ABL supplies an MMU-off entry. EFI applications run with a
++	 * constrained identity map derived from both verified trees. */
++	extern void pipa_esp_enable_caches(void);
++	pipa_esp_enable_caches();
++	return;
++#endif
++
+ 	/* Initial Pipa bring-up keeps data caching and translation disabled.
+ 	 * ABL hands this wrapper MMU/D-cache off; its entry checks both bits.
+ 	 * Do not construct the generic broad DDR map or speculate into secure
+--- a/drivers/video/simplefb.c
++++ b/drivers/video/simplefb.c
+@@ -51,7 +51,7 @@
+ 	if (plat->base % SZ_4K)
+ 		log_warning("Framebuffer base %lx is not 4k aligned!\n", plat->base);
+ 	/* Pipa bring-up runs with MMU/D-cache off, so no page table exists. */
+-	if (dcache_status())
++	if (!IS_ENABLED(CONFIG_PIPA_ESP_MENU) && dcache_status())
+ 		mmu_map_region((phys_addr_t)plat->base,
+ 			       (phys_addr_t)ALIGN(plat->size, SZ_4K), false);
+ #endif
+--- a/drivers/soc/qcom/cmd-db.c
++++ b/drivers/soc/qcom/cmd-db.c
+@@ -248,7 +248,13 @@
+ 	}
+ 
+ 	/* On SM8550/SM8650 and newer SoCs cmd-db might not be mapped */
+-	mmu_map_region((phys_addr_t)base, (phys_size_t)size, false);
++	if (IS_ENABLED(CONFIG_PIPA_ESP_MENU)) {
++		/* Already mapped as the audited noncacheable shared aperture. */
++		if ((phys_addr_t)base != 0x80860000 || size != 0x20000)
++			return -ERANGE;
++	} else {
++		mmu_map_region((phys_addr_t)base, (phys_size_t)size, false);
++	}
+ 
+ 	cmd_db_header = base;
+ 	if (!cmd_db_magic_matches(cmd_db_header)) {

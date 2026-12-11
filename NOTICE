@@ -6,7 +6,8 @@ Independent project tooling, host tests and documentation:
 GNU GPL version 3 only (SPDX: GPL-3.0-only). Full text: LICENSE.
 
 Boot-runtime integration is a required exception. src/, configs/, patches/,
-assets/menu-art.h and assets/menu-render.h remain GPL-2.0-or-later.
+assets/menu-art.h, assets/menu-render.h and the linked test adapter
+tests/qemu_esp_adapter.c remain GPL-2.0-or-later.
 Full GPLv2 text: LICENSES/GPL-2.0.txt. U-Boot includes GPLv2-only components,
 so the combined runtime must remain GPLv2-compatible. See docs/LICENSING.md.
 

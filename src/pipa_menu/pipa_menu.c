@@ -65,9 +65,8 @@ static int do_pipa_menu(struct cmd_tbl *cmdtp,int flag,int argc,char *const argv
         wait_power_release();cli_ch_init(&input);
         env_set("pipa_choice",choices[selected]);
         env_set("stdout",oldout);env_set("stderr",olderr);
-        run_command(commands[selected],0);
+        failed = run_command(commands[selected],0) != 0;
         env_set("stdout","nulldev");env_set("stderr","nulldev");
-        failed=true;
     }
 }
 U_BOOT_CMD(pipa_menu,1,0,do_pipa_menu,"choose Android or Linux with Volume and Power","");

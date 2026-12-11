@@ -169,7 +169,7 @@ def android_boot(data, *, allow_menu=False):
                 'Legacy Android boot ID is neither zero nor the canonical SHA1; corrupt image or unknown OEM checksum.')
     kernel, extent, compressed = arm64_image(blobs['kernel'])
     if not allow_menu:
-        require(kernel[0x300000:0x300008] != b'PIPADIR2' and
+        require(kernel[0x300000:0x300008] not in (b'PIPADIR2', b'PIPAESP1') and
                 not any(marker in kernel for marker in
                         (b'PIPA-EARLY-HALL', b'PIPA-UBOOT-MENU', b'SHENG-EARLY-HALL', b'SHENG-UBOOT-MENU')),
                 'This is already a selector image. Supply the original Android boot.img.')

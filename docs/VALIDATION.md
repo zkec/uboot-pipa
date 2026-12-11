@@ -1,15 +1,22 @@
-# Host validation for direct ABL entry
+# ESP version validation
 
-The pipa build was cross-compiled and checked on 2026-12-11. The OS images and ABL handoff used in these tests are synthetic. Hardware qualification requires a physical Xiaomi Pad 6.
+The tests use synthetic Android inputs, a pinned pipa device tree and disposable disk images. The following checks exercised the firmware and its storage formats.
 
-| Check | What it establishes |
+| Target | What ran |
 | --- | --- |
-| Pinned AArch64 U-Boot build | The Qualcomm direct-entry firmware links from both a clean checkout and a checkout previously used for the old menu. |
-| Android boot container | Android’s own `mkbootimg` and `unpack_bootimg` were used with v0 through v4 synthetic inputs. The packaged images retained the stock kernel payload, outer Android ramdisk, header command line and applicable DT sections. Cases covered raw and gzip storage and ARM64 text offsets of zero and 512 KiB. |
-| Linux device tree | The builder also packaged the actual upstream `sm8250-xiaomi-pipa.dtb` alongside synthetic kernels and a synthetic ABL handoff. This exercises its DRAM placeholder, reserved regions and portrait framebuffer. |
-| Host unit tests | All 54 tests passed. The suite checks supported image formats, input inspection, RAM plans, ARM64 Linux placement, PM8150 power policy, renderer bounds and verifier behavior. |
-| ARM64 emulation | All 31 cases passed. The verifier starts at the packaged U-Boot reset instruction. It exercises incoming register capture, handoff validation and relocation. The Android command reaches the restored kernel entry with the original DT pointer in `x0` and zeros in `x1`–`x3`. A case with a different live slot checks against accidentally using the build-time capture. The Linux case runs U-Boot’s FIT accessors, gzip decompression and ARM64 placement code, then checks the decoded image hash, entry address and size. Cases also cover invalid maps, overlapping buffers and damaged payloads. |
+| Pipa firmware, cross-compiled for ARM64 | Android’s own mkbootimg and unpack_bootimg round-tripped header versions 0 through 4, raw and gzip kernels, the original Android ramdisk and applicable companion sections. The pipa command retained the live Android DT pointer at kernel entry. Unicorn executes the linked entry, relocation, Android handoff, EFI memory policy and boot command. The ESP test substitutes devices and firmware calls to exercise missing media, ambiguous partitions, the fallback and a registered entry. |
+| ARM64 QEMU and real GRUB | With an empty variable store, the same ESP boot function launched a real ARM64 GRUB executable at `/EFI/BOOT/BOOTAA64.EFI`. A boot entry for a second GRUB at `/EFI/debian/grubaa64.efi` was then saved. A fresh VM process using the same disk launched that second file. Each executable printed a different marker. QEMU supplied a virtio disk and its own board DT. [ARM64 QEMU test](../tools/test_esp_qemu.py) |
+| Real Linux efivarfs on AArch64 QEMU | GRUB started Linux 7.3.0 using the EFI stub. The first VM wrote and read an ordinary nonvolatile EFI variable, exported the U-Boot snapshot, flushed the FAT ESP and powered off. A second VM read the same value from its own mounted efivarfs. In a separate pair of boots, skipping the save made the new variable disappear. The disposable guest used a small C test program for the export; the repository’s Python helper was tested separately. |
+| Upstream U-Boot sandbox | The FAT variable store retained a boot entry and its order across process restarts. A volatile variable disappeared. The EFI runtime self-test ran after `ExitBootServices()`. The sync helper restored an exported snapshot and rejected bad data. [Variable test](../tools/test_esp_variables.py) |
 
-The emulator supplies the firmware PSCI version and CPU state for alternate entry modes, and substitutes the final platform cleanup calls. Physical tests still need to establish how Xiaomi’s ABL loads an image on specific firmware, how its display and buttons behave, and whether either OS reaches userspace on pipa. See [BRINGUP.md](BRINGUP.md).
+The source-level board checks cover the UFS clock, PHY, reset and DMA wiring in the pinned pipa DT. Eight additional checks execute the cross-compiled SM8250 clock code with emulated registers.
 
-Run `make test`, `make build` and `make synthetic-check` as described in [DEVELOPMENT.md](DEVELOPMENT.md). For each candidate, `qa.json` records the exercised cases and the exact image digest. The source package is suitable for publishing. The synthetic test images contain fake kernels.
+On both the synthetic tree and the upstream pipa tree, the ARM64 emulator ran the firmware instructions that enable the MMU and caches. The test walked the primary and emergency page tables at the boundaries of every mapped range, including the framebuffer and Qualcomm shared memory. It also checked that the Android handoff disables address translation and the data cache. These checks exercise the emitted ARM64 code. Measuring UFS DMA coherency still requires hardware.
+
+## Reproduction
+
+Run `make test`, `make build` and `make synthetic-check` from this branch. The synthetic image contains a fake Android kernel and must only be used by the host tests. The generated `qa.json` identifies the image tested. [Build instructions](DEVELOPMENT.md)
+
+## Hardware still needed
+
+Only a physical pipa can verify the Xiaomi ABL handoff, internal UFS link and DMA, board display and keys, Android startup, and Linux startup and variable persistence on the tablet. Check those with a temporary boot and verified backups before considering installation. [First-device checklist](BRINGUP.md)

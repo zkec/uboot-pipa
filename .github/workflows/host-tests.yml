@@ -19,7 +19,7 @@ jobs:
           make public-check
           make source-release
 
-  uboot-direct-handoff:
+  uboot-esp-handoff:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -34,7 +34,7 @@ jobs:
             clang lld llvm device-tree-compiler xxd
           python3 -m venv .venv
           .venv/bin/pip install -r requirements-test.txt
-      - name: Build pinned U-Boot and exercise the direct ARM64 handoff
+      - name: Build pinned U-Boot and exercise the ARM64 ESP menu
         run: |
           make build JOBS=2
           make synthetic-check

@@ -27,7 +27,7 @@ A prospective tester needs:
 
 - **Xiaomi Pad 6, codename `pipa`**, with an already unlocked bootloader. Pad 6S Pro (`sheng`), Pad 6 Pro and other Xiaomi tablets are different targets.
 - A known-working Android installation and exact, unwrapped Android `boot.img` from its currently installed firmware/root setup. Matching companion partitions must remain in place.
-- A known-working **native ARM64 Linux** installation for that same tablet, plus its kernel, device tree, initramfs and command line. The root filesystem must already contain the matching kernel modules and device firmware.
+- A known-working **native ARM64 Linux** installation for that same tablet, a matching pipa board DTB, one internal GPT/FAT ESP, an AArch64 EFI loader, and its kernel, initramfs and boot configuration. The root filesystem must already contain the matching kernel modules and device firmware.
 - The **live Android bootloader handoff device tree** and a reviewed memory-layout plan from that same tablet and firmware. A generic source DTS or a capture from sheng is not a substitute.
 - Verified original boot/recovery backups, a working way back to Xiaomi fastboot, a reliable USB cable and an external Linux computer for initial diagnosis.
 
@@ -37,15 +37,6 @@ The stock Android DTB, partition sizes and free RAM layout have not been collect
 
 The parsers accept only the boot-image, kernel and initramfs layouts explicitly handled in `tools/formats.py`. Unsupported compression, ambiguous extra payloads, signatures or layouts are rejected rather than silently discarded. A source image already containing another selector is not an original Android input.
 
-The Linux input directory contains:
-
-```text
-Image.gz       native ARM64 Linux kernel
-linux.dtb      matching xiaomi,pipa device tree
-initramfs.gz   matching gzip or uncompressed newc initramfs with /init
-cmdline.txt    the known-working native Linux command line
-```
-
-A compatible native v0 Linux boot image can be split with `tools/extract_linux.py`; other layouts need explicit component inputs. Extracting files does not install a kernel or its modules.
+Only the board DTB is needed from Linux when building the menu. It must describe the enabled internal UFS host and its actual SM8250 dependencies. Keep your loader and kernel files on the installed system. Place an AArch64 EFI application at `/EFI/BOOT/BOOTAA64.EFI` to use the fallback path. [ESP setup](BRINGUP.md)
 
 The combined payload must fit both the actual boot partition capacity and the reviewed RAM regions. Passing those bounds is necessary, but does not establish that Xiaomi's bootloader will accept the modified image.

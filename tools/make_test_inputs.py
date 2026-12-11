@@ -2,12 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Create SYNTHETIC host-only fixtures. These are not bootable tablet images."""
 import argparse
-import gzip
 import json
 from pathlib import Path
 import struct
 from common import require,run
-from formats import CpioEntry,write_cpio
 
 ANDROID_DTS='''/dts-v1/;
 / { #address-cells=<2>; #size-cells=<2>;
@@ -22,8 +20,32 @@ ANDROID_DTS='''/dts-v1/;
 };
 '''
 LINUX_DTS=ANDROID_DTS.replace('"qcom,kona-mtp","qcom,kona","qcom,mtp"','"xiaomi,pipa","qcom,sm8250"').replace('SYNTHETIC_DO_NOT_BOOT','root=/dev/nonexistent SYNTHETIC_DO_NOT_BOOT').replace('cont_splash_region@9c000000','cont-splash@9c000000')
-PLAN={'schema':1,'device':'pipa','android_load':'0xa0000000','control_dtb':'0xb4000000',
-      'linux_dtb':'0xb4200000','linux_load':'0xa8000000','linux_initrd':'0xac000000',
+
+# Only for host validation. The references match the upstream SM8250 binding.
+LINUX_DTS += '''
+/ {
+ soc@0 { compatible="simple-bus"; #address-cells=<2>; #size-cells=<2>; ranges;
+  gcc: clock-controller@100000 { compatible="qcom,gcc-sm8250"; reg=<0 0x100000 0 0x1f0000>;
+   #clock-cells=<1>; #reset-cells=<1>; #power-domain-cells=<1>; };
+  rpmh: ref-clock { compatible="qcom,sm8250-rpmh-clk"; #clock-cells=<1>; };
+  smmu: iommu@15000000 { compatible="qcom,sm8250-smmu-500","qcom,smmu-500";
+   reg=<0 0x15000000 0 0x100000>; #iommu-cells=<2>; };
+  host: ufshc@1d84000 { compatible="qcom,sm8250-ufshc","qcom,ufshc","jedec,ufs-2.0";
+   reg=<0 0x1d84000 0 0x3000>; phys=<&phy>; phy-names="ufsphy";
+   resets=<&gcc 33>; reset-names="rst"; #reset-cells=<1>; power-domains=<&gcc 4>;
+   iommus=<&smmu 0xe0 0>,<&smmu 0x4e0 0>;
+   clock-names="core_clk","bus_aggr_clk","iface_clk","core_clk_unipro","ref_clk",
+               "tx_lane0_sync_clk","rx_lane0_sync_clk","rx_lane1_sync_clk";
+   clocks=<&gcc 162>,<&gcc 6>,<&gcc 161>,<&gcc 171>,<&rpmh 0>,<&gcc 170>,<&gcc 168>,<&gcc 169>;
+  };
+  phy: phy@1d87000 { compatible="qcom,sm8250-qmp-ufs-phy"; reg=<0 0x1d87000 0 0x1000>;
+   #phy-cells=<0>; clocks=<&rpmh 0>,<&gcc 166>,<&gcc 148>; clock-names="ref","ref_aux","qref";
+   resets=<&host 0>; reset-names="ufsphy"; power-domains=<&gcc 4>; };
+ };
+};
+'''
+PLAN={'schema':2,'device':'pipa','android_load':'0xa0000000','control_dtb':'0xb4000000',
+      'linux_dtb':'0xb4200000',
       'uboot_arena_start':'0xc0000000','uboot_arena_size':'0x8000000'}
 
 def kernel(flavour):
@@ -49,11 +71,6 @@ def create(out):
     struct.pack_into('<IIII',header,8,len(raw),len(ramdisk),0,1580)
     struct.pack_into('<I',header,40,3)
     (out/'android.img').write_bytes(header+raw+ramdisk)
-    fields=[0]*13;fields[1]=0o100755;fields[4]=1
-    init=write_cpio([CpioEntry('init',fields,b'#!/bin/sh\necho SYNTHETIC_DO_NOT_BOOT\nexit 1\n'),CpioEntry('TRAILER!!!',[0]*13,b'')])
-    (out/'linux/Image.gz').write_bytes(gzip.compress(kernel('linux'),mtime=0))
-    (out/'linux/initramfs.gz').write_bytes(init)
-    (out/'linux/cmdline.txt').write_text('root=/dev/nonexistent SYNTHETIC_DO_NOT_BOOT\n')
     (out/'layout.json').write_text(json.dumps(PLAN,indent=2)+'\n')
     (out/'DO-NOT-BOOT.txt').write_text('Synthetic host-only test data. Never send any resulting image to fastboot.\n')
     print('Created synthetic HOST-ONLY fixtures in',out)

@@ -45,7 +45,7 @@ pipa_entry_guard:
 	cmp	x9, x5
 	b.hi	pipa_entry_rejected
 3:	add	x10, x5, #0x300000
-	add	x11, x10, #200
+	add	x11, x10, #152
 	cmp	x11, x7
 	b.hi	pipa_entry_rejected
 	ldr	x11, [x10, #16]		/* directory.android_load */

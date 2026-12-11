@@ -6,8 +6,8 @@ This is a mixed-license boot project. The root license does not replace third-pa
 
 | Component | License |
 | --- | --- |
-| `tools/`, `tests/`, root Makefile and project documentation | GPL-3.0-only |
-| `src/`, `configs/`, `patches/`, `assets/menu-art.h`, `assets/menu-render.h` | GPL-2.0-or-later, preserving U-Boot runtime compatibility |
+| `tools/`, Python tests, root Makefile and project documentation | GPL-3.0-only |
+| `src/`, `configs/`, `patches/`, `tests/qemu_esp_adapter.c`, `assets/menu-art.h`, `assets/menu-render.h` | GPL-2.0-or-later, preserving U-Boot runtime compatibility |
 | `vendor/libfdt/` | Its original dual GPL/BSD terms and notices |
 | Icons and artwork | Their original licenses and attribution in [NOTICE](../NOTICE) and [ARTWORK.txt](../assets/ARTWORK.txt) |
 

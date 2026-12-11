@@ -6,10 +6,11 @@
 #include <linux/string.h>
 #include <vsprintf.h>
 #include "pipa_direct.h"
+#include "pipa_esp_windows.h"
 
 #define LIMIT_4G 0x100000000ULL
 #define PAGE_2M 0x200000ULL
-_Static_assert(sizeof(struct pipa_directory) == 200, "PIPADIR2 layout");
+_Static_assert(sizeof(struct pipa_directory) == 152, "PIPAESP1 layout");
 struct span { u64 addr, size; };
 
 static bool valid(struct span s)
@@ -20,6 +21,13 @@ static bool valid(struct span s)
 static bool overlap(struct span a, struct span b)
 {
 	return a.addr < b.addr + b.size && b.addr < a.addr + a.size;
+}
+
+static bool overlaps_firmware_window(struct span area)
+{
+	return overlap(area, (struct span){PIPA_FB_BASE, PIPA_FB_SIZE}) ||
+	       overlap(area, (struct span){PIPA_CMD_DB_BASE, PIPA_CMD_DB_SIZE}) ||
+	       overlap(area, (struct span){PIPA_SMEM_BASE, PIPA_SMEM_SIZE});
 }
 
 static bool contained(struct span s, struct span outer)
@@ -154,18 +162,18 @@ static bool android_ramdisk(const void *fdt, int chosen, struct span *r, bool re
 static bool valid_directory(uintptr_t base, const struct pipa_directory *d, u64 total)
 {
 	struct span slots[] = {
-		{ d->android_offset, d->android_bytes }, { d->fit_offset, d->fit_bytes },
+		{ d->android_offset, d->android_bytes },
 		{ d->control_offset, d->control_bytes }, { d->reference_offset, d->reference_bytes }
 	};
 	u64 i, j, text_offset;
 	const u8 *stock;
 
-	if (memcmp(d->magic, "PIPADIR2", 8) || d->total_size != total ||
+	if (memcmp(d->magic, "PIPAESP1", 8) || d->total_size != total ||
 	    d->android_load != base || d->android_requires_initrd > 1 ||
 	    d->android_bytes < 64 || d->android_extent < d->android_bytes ||
 	    d->android_extent > total || d->control_bytes > PIPA_FDT_SPACE - 65536 ||
 	    d->reference_bytes > PIPA_FDT_SPACE || d->control_bytes < 40 ||
-	    d->reference_bytes < 40 || d->fit_bytes < 40 || d->fit_bytes > 0x2000000)
+	    d->reference_bytes < 40)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(slots); i++) {
 		if (slots[i].addr < PIPA_DIRECTORY_OFFSET + sizeof(*d) ||
@@ -191,49 +199,23 @@ static bool prop64(const void *fdt, int node, const char *key, u64 expected)
 	return p && len == 8 && get_unaligned_be64(p) == expected;
 }
 
-static bool hex_property(const void *tree, int node, const char *name, u64 value)
+static bool control_addresses(const struct pipa_directory *d, const void *control)
 {
-	int len;
-	const char *p = fdt_getprop(tree, node, name, &len);
-	char *end;
-
-	return p && len >= 2 && len <= 17 && p[len - 1] == '\0' &&
-	       simple_strtoull(p, &end, 16) == value && end == p + len - 1;
-}
-
-static bool load_addresses(const struct pipa_directory *d, const void *ctrl, const void *fit)
-{
-	int chosen = fdt_path_offset(ctrl, "/chosen"), len;
-	int kernel = fdt_path_offset(fit, "/images/kernel");
-	int ramdisk = fdt_path_offset(fit, "/images/ramdisk");
-	const u8 *arena = fdt_getprop(ctrl, chosen, "pipa,uboot-arena", &len);
-	int ramdisk_bytes, kernel_bytes;
-	const u8 *compressed = fdt_getprop(fit, kernel, "data", &kernel_bytes);
-
-	if (!fdt_getprop(fit, ramdisk, "data", &ramdisk_bytes) || ramdisk_bytes <= 0 ||
-	    ramdisk_bytes != d->initrd_capacity || !compressed || kernel_bytes < 18 ||
-	    get_unaligned_le32(compressed + kernel_bytes - 4) > d->linux_capacity)
-		return false;
+	int chosen = fdt_path_offset(control, "/chosen"), len;
+	const u8 *arena = fdt_getprop(control, chosen, "pipa,uboot-arena", &len);
 
 	return arena && len == 16 && get_unaligned_be64(arena) == d->uboot_arena_start &&
 	       get_unaligned_be64(arena + 8) == d->uboot_arena_size &&
-	       prop64(ctrl, chosen, "pipa,os-fdt", d->linux_dtb) &&
-	       hex_property(ctrl, chosen, "pipa,bootm-low", d->linux_load) &&
-	       hex_property(ctrl, chosen, "pipa,bootm-size", d->linux_capacity) &&
-	       prop64(fit, kernel, "load", d->linux_load) &&
-	       prop64(fit, kernel, "entry", d->linux_load) &&
-	       prop64(fit, ramdisk, "load", d->linux_initrd);
+	       prop64(control, chosen, "pipa,os-fdt", d->linux_dtb);
 }
 
 static bool valid_map(const struct pipa_directory *d, const void *original,
 		      const void *reference, const void *control, struct span initrd)
 {
 	struct span blob = { (uintptr_t)original, fdt_totalsize(original) };
-	const struct span framebuffer = { 0x9c000000, 0x2300000 };
 	struct span area[] = {
 		{d->android_load, d->total_size}, {d->control_dtb, PIPA_FDT_SPACE},
-		{d->linux_dtb, PIPA_FDT_SPACE}, {d->linux_load, d->linux_capacity},
-		{d->linux_initrd, d->initrd_capacity}, {d->uboot_arena_start, d->uboot_arena_size}
+		{d->linux_dtb, PIPA_FDT_SPACE}, {d->uboot_arena_start, d->uboot_arena_size}
 	};
 	int sm = memory_node(original), rm = memory_node(reference), cm = memory_node(control);
 	int i, j;
@@ -244,17 +226,18 @@ static bool valid_map(const struct pipa_directory *d, const void *original,
 	    !equal_prop(original, 0, reference, 0, "compatible") ||
 	    !equal_prop(original, 0, reference, 0, "qcom,board-id") ||
 	    !same_reservations(original, reference) || !same_reservations(reference, original) ||
-	    !in_ram(original, sm, blob) || overlap(blob, framebuffer))
+	    !in_ram(original, sm, blob) || overlaps_firmware_window(blob))
 		return false;
 	if (initrd.size && (!in_ram(original, sm, initrd) || overlap(initrd, blob) ||
-			    overlap(initrd, framebuffer)))
+			    overlaps_firmware_window(initrd)))
 		return false;
 	if (d->uboot_arena_size < 0x8000000 || d->uboot_arena_size > 0x20000000 ||
 	    ((d->uboot_arena_size | d->uboot_arena_start) & (PAGE_2M - 1)))
 		return false;
 	for (i = 0; i < ARRAY_SIZE(area); i++) {
 		if (!valid(area[i]) || (area[i].addr & 4095) || !in_ram(original, sm, area[i]) ||
-		    !outside_reserved(original, area[i]) || !outside_reserved(control, area[i]) ||
+		    overlaps_firmware_window(area[i]) || !outside_reserved(original, area[i]) ||
+		    !outside_reserved(control, area[i]) ||
 		    overlap(area[i], blob) || (initrd.size && overlap(area[i], initrd)))
 			return false;
 		for (j = 0; j < i; j++)
@@ -267,7 +250,7 @@ static bool valid_map(const struct pipa_directory *d, const void *original,
 void *pipa_prepare_fdt(const void *original, uintptr_t base)
 {
 	const struct pipa_directory *d;
-	const void *reference, *template, *fit;
+	const void *reference, *template;
 	void *control;
 	struct span initrd = {0};
 	u64 total, input = (uintptr_t)original;
@@ -280,7 +263,7 @@ void *pipa_prepare_fdt(const void *original, uintptr_t base)
 	if (total <= PIPA_DIRECTORY_OFFSET + sizeof(*d) || total > PIPA_MAX_BUNDLE ||
 	    total > LIMIT_4G - base || (input & 7) || input < 0x80000000 ||
 	    input > LIMIT_4G - PIPA_FDT_SPACE ||
-	    overlap((struct span){input, PIPA_FDT_SPACE}, (struct span){0x9c000000, 0x2300000}) ||
+	    overlaps_firmware_window((struct span){input, PIPA_FDT_SPACE}) ||
 	    overlap((struct span){input, PIPA_FDT_SPACE}, (struct span){base, total}))
 		return NULL;
 	d = (const struct pipa_directory *)(base + PIPA_DIRECTORY_OFFSET);
@@ -288,9 +271,8 @@ void *pipa_prepare_fdt(const void *original, uintptr_t base)
 		return NULL;
 	reference = (const void *)(base + d->reference_offset);
 	template = (const void *)(base + d->control_offset);
-	fit = (const void *)(base + d->fit_offset);
 	if (fdt_check_full(reference, d->reference_bytes) || fdt_check_full(template, d->control_bytes) ||
-	    fdt_check_full(fit, d->fit_bytes) || !load_addresses(d, template, fit) ||
+	    !control_addresses(d, template) ||
 	    fdt_node_check_compatible(template, 0, "xiaomi,pipa"))
 		return NULL;
 	/* Bound both the header and the declared tree extent against the
@@ -319,7 +301,6 @@ void *pipa_prepare_fdt(const void *original, uintptr_t base)
 	    fdt_setprop_u64(control, chosen, "pipa,android-load", base) ||
 	    fdt_setprop_u64(control, chosen, "pipa,android-image-bytes", d->android_bytes) ||
 	    fdt_setprop_u64(control, chosen, "pipa,android-fdt", input) ||
-	    fdt_setprop_u64(control, chosen, "pipa,linux-fit", (uintptr_t)fit) ||
 	    fdt_setprop(control, chosen, "pipa,android-sha256", d->android_sha256, 32) ||
 	    fdt_pack(control))
 		return NULL;

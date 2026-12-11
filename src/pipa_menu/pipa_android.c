@@ -50,7 +50,7 @@ int pipa_copy_android(const void *control, uintptr_t *entry, const void **origin
 	    total > 0x100000000ULL - target)
 		return -EINVAL;
 	d = (const void *)(uintptr_t)(target + PIPA_DIRECTORY_OFFSET);
-	if (memcmp(d->magic, "PIPADIR2", 8) || d->android_load != target ||
+	if (memcmp(d->magic, "PIPAESP1", 8) || d->android_load != target ||
 	    d->total_size != total || d->android_bytes != bytes || bytes < 64 ||
 	    bytes > d->android_extent || d->android_extent > total ||
 	    d->android_offset < PIPA_DIRECTORY_OFFSET + sizeof(*d) ||

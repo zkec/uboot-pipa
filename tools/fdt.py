@@ -29,12 +29,11 @@ def properties(data):
         else:require(False,'Unknown FDT token')
     require(False,'FDT terminator missing')
 
-def prepare_control(source, cmdline, work, dtc, layout, android_dtb):
+def prepare_control(source, work, dtc, layout, android_dtb):
     from layout import tree_ranges, FB
-    props,banks,reservations,memory=tree_ranges(source,native=True)
-    ap,abanks,ares,amemory=tree_ranges(android_dtb)
+    props,_,reservations,memory=tree_ranges(source,native=True)
+    _,abanks,ares,_=tree_ranges(android_dtb)
     require(b'xiaomi,pipa' in props.get(('/','compatible'),b'').split(b'\0'),'DTB must identify xiaomi,pipa')
-    require(0<len(cmdline.encode())<4096 and '\0' not in cmdline and '\n' not in cmdline,'Invalid Linux command line')
     source_file=work/'linux-source.dtb';source_file.write_bytes(source)
     run([dtc,'-I','dtb','-O','dts','-o',work/'linux-source.dts',source_file])
     original=(work/'linux-source.dts').read_text()
@@ -46,13 +45,11 @@ def prepare_control(source, cmdline, work, dtc, layout, android_dtb):
             extra+='};\n&{'+path+'} { status="disabled"; };\n/ {\n'
     if memory!='/memory':extra+='/delete-node/ '+memory[1:]+';\n'
     cells=lambda vals:' '.join(f'0x{half:x}' for x in vals for half in (x>>32,x&0xffffffff))
-    escaped=cmdline.replace('\\','\\\\').replace('"','\\"')
     extra+='memory { device_type="memory"; reg=<'+cells([v for pair in abanks for v in pair])+'>; };\n'
     extra+='chosen { #address-cells=<2>; #size-cells=<2>; ranges;\n'
-    extra+='pipa,native-boot="experimental-v1"; pipa,linux-bootargs="'+escaped+'";\n'
+    extra+='pipa,native-boot="esp-v1"; /delete-property/ bootargs; /delete-property/ linux,initrd-start; /delete-property/ linux,initrd-end;\n'
     extra+='pipa,uboot-arena=<'+cells([layout['uboot_arena_start'],layout['uboot_arena_size']])+'>;\n'
     extra+='pipa,os-fdt=<'+cells([layout['linux_dtb']])+'>;\n'
-    extra+='pipa,bootm-low="'+format(layout['linux_load'],'x')+'"; pipa,bootm-size="'+format(layout['linux_capacity'],'x')+'";\n'
     extra+='framebuffer { compatible="simple-framebuffer"; reg=<'+cells(FB)+'>; width=<1800>; height=<2880>; stride=<7200>; format="a8r8g8b8"; status="okay"; };\n};\n'
     # Preserve all native reservations and add stock firmware ranges as no-map.
     # A duplicate exclusion is harmless; dropping a secure reservation is not.

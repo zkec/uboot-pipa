@@ -12,8 +12,7 @@ struct pipa_directory {
 	char magic[8];
 	u64 total_size, android_load, android_offset, android_bytes, android_extent;
 	u64 control_offset, control_bytes, reference_offset, reference_bytes;
-	u64 fit_offset, fit_bytes, control_dtb, linux_dtb;
-	u64 linux_load, linux_capacity, linux_initrd, initrd_capacity;
+	u64 control_dtb, linux_dtb;
 	u64 uboot_arena_start, uboot_arena_size, android_requires_initrd;
 	u8 android_sha256[32];
 };

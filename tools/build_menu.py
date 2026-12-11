@@ -1,95 +1,38 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Package a direct ABL → U-Boot menu from private pipa firmware and Linux inputs."""
+"""Package a direct ABL → U-Boot menu from private pipa firmware for the internal EFI System Partition."""
 import argparse
-import gzip
 import json
-import os
 from pathlib import Path
-import re
 import struct
 
-from common import ROOT, require, run, sha
-from fdt import prepare_control, properties
-from formats import MAX_KERNEL, align, android_boot, arm64_image, read_cpio, repack_android, validate_dtb
+from common import ROOT, require, sha
+from esp_board import validate_storage_tree
+from fdt import prepare_control
+from formats import MAX_KERNEL, align, android_boot, arm64_image, repack_android, validate_dtb
 from layout import DT_BYTES, initrd_range, parse_plan, tree_ranges, validate
 
 # Wire format shared with the early Qualcomm U-Boot board code. U-Boot text,
 # relocation records, BSS and initial stack all fit below the directory.
 DIRECTORY_OFFSET = 0x300000
-MAGIC = b'PIPADIR2'
+MAGIC = b'PIPAESP1'
 FIELDS = (
     'total_size', 'android_load', 'android_offset', 'android_bytes', 'android_extent',
     'control_offset', 'control_bytes', 'reference_offset', 'reference_bytes',
-    'fit_offset', 'fit_bytes', 'control_dtb', 'linux_dtb', 'linux_load', 'linux_capacity',
-    'linux_initrd', 'initrd_capacity', 'uboot_arena_start', 'uboot_arena_size',
+    'control_dtb', 'linux_dtb', 'uboot_arena_start', 'uboot_arena_size',
     'android_requires_initrd',
 )
-DIRECTORY = struct.Struct('<8s20Q32s')
-BUILDDIR = ROOT / '.build/u-boot'
+DIRECTORY = struct.Struct('<8s14Q32s')
+BUILDDIR = ROOT / '.build/u-boot-esp'
 PAGE = 0x1000
 BLOCK = 0x200000
-
-
-def validate_linux_load(kernel, load, banks):
-    """Reject a second, unplanned kernel move by U-Boot's arm64 booti_setup."""
-    text_offset = struct.unpack_from('<Q', kernel, 8)[0]
-    flags = struct.unpack_from('<Q', kernel, 24)[0]
-    if flags & (1 << 3):
-        require(text_offset <= load, 'Linux ARM64 text_offset exceeds its load address')
-        base = load - text_offset
-    else:
-        base = min(start for start, _ in banks)
-    destination = align(base, BLOCK) + text_offset
-    require(destination == load, 'U-Boot would relocate the Linux Image outside its reviewed load address')
-
-
-def make_linux_fit(work, compressed, initrd, layout):
-    for name, data in (('native-Image.gz', compressed), ('initramfs.gz', initrd)):
-        (work / name).write_bytes(data)
-
-    def cells(address):
-        return f'0x{address >> 32:x} 0x{address & 0xffffffff:x}'
-
-    its = f'''/dts-v1/;
-/ {{
-    description = "Xiaomi Pad 6 native Linux"; #address-cells = <2>;
-    images {{
-        kernel {{
-            data = /incbin/("native-Image.gz"); type = "kernel"; arch = "arm64";
-            os = "linux"; compression = "gzip";
-            load = <{cells(layout['linux_load'])}>; entry = <{cells(layout['linux_load'])}>;
-            hash {{ algo = "sha256"; }};
-        }};
-        ramdisk {{
-            data = /incbin/("initramfs.gz"); type = "ramdisk"; arch = "arm64";
-            os = "linux"; compression = "none"; load = <{cells(layout['linux_initrd'])}>;
-            hash {{ algo = "sha256"; }};
-        }};
-    }};
-    configurations {{ default = "native"; native {{ kernel = "kernel"; ramdisk = "ramdisk"; }}; }};
-}};
-'''
-    (work / 'native.its').write_text(its)
-    env = dict(os.environ, SOURCE_DATE_EPOCH='0',
-               PATH=str(BUILDDIR / 'scripts/dtc') + os.pathsep + os.environ['PATH'])
-    run([BUILDDIR / 'tools/mkimage', '-f', 'native.its', 'native.itb'], cwd=work, env=env)
-    fit = (work / 'native.itb').read_bytes()
-    require(len(fit) <= 0x2000000, 'FIT exceeds the supported staging capacity')
-    props = properties(fit)
-    for name, data in (('kernel', compressed), ('ramdisk', initrd)):
-        node = '/images/' + name
-        require(props[(node, 'data')] == data and
-                props[(node + '/hash', 'value')] == bytes.fromhex(sha(data)),
-                'FIT readback failed for ' + name)
-    return fit
 
 
 def read_uboot(path):
     data = path.read_bytes()
     manifest = json.loads((BUILDDIR / 'build-manifest.json').read_text())
-    require(manifest.get('device') == 'pipa' and manifest.get('direct_bundle_version') == 2 and
-            manifest.get('pipa_runtime_mmu_disabled') is True,
+    require(manifest.get('device') == 'pipa' and manifest.get('esp_bundle_version') == 1 and
+            manifest.get('pipa_efi_identity_mmu') is True,
             'Rebuild U-Boot with the pipa direct-entry integration')
     require(sha(data) == manifest['u_boot_sha256'], 'U-Boot image differs from its build manifest')
     _, extent, compressed = arm64_image(data)
@@ -98,7 +41,7 @@ def read_uboot(path):
     return data
 
 
-def build_bundle(uboot, stock, layout, control, reference, fit):
+def build_bundle(uboot, stock, layout, control, reference):
     text_offset = struct.unpack_from('<Q', stock.kernel, 8)[0]
     require(text_offset <= layout['android_load'] and layout['android_load'] % BLOCK == text_offset % BLOCK,
             'Android load address does not match its ARM64 text_offset')
@@ -106,7 +49,7 @@ def build_bundle(uboot, stock, layout, control, reference, fit):
             'Legacy boot header kernel address differs from reviewed Android load address')
     require(len(control) <= DT_BYTES - 0x10000, 'Control DTB is too large for runtime fixups')
 
-    parts = (('control', control), ('reference', reference), ('fit', fit), ('android', stock.kernel))
+    parts = (('control', control), ('reference', reference), ('android', stock.kernel))
     fields = dict(layout, android_extent=stock.extent,
                   android_requires_initrd=int(bool(stock.ramdisk) or initrd_range(properties(reference)) is not None))
     position = DIRECTORY_OFFSET + DIRECTORY.size
@@ -143,7 +86,7 @@ def build(args):
     require(4096 <= args.boot_capacity <= 0x10000000 and args.boot_capacity % PAGE == 0,
             'Invalid boot partition capacity')
     reference = args.android_dtb.read_bytes()
-    android_props, banks, _, _ = tree_ranges(reference)
+    android_props, _, _, _ = tree_ranges(reference)
     require(not any(('/chosen', key) in android_props for key in ('pipa,native-boot', 'sheng,native-boot')),
             'An Android ABL handoff is required, not a menu-generated Linux device tree')
     require(len(reference) == struct.unpack_from('>I', reference, 4)[0] and
@@ -152,23 +95,11 @@ def build(args):
     layout = parse_plan(plan)
     uboot = read_uboot(args.u_boot)
 
-    compressed = (args.linux / 'Image.gz').read_bytes()
-    linux, extent, is_gzip = arm64_image(compressed)
-    release = re.search(rb'Linux version ([^\s\0]+)', linux)
-    require(release is not None, 'Expected a native Linux Image')
-    if not is_gzip:
-        compressed = gzip.compress(linux, mtime=0)
-    validate_linux_load(linux, layout['linux_load'], banks)
-    initrd = (args.linux / 'initramfs.gz').read_bytes()
-    require(any(e.name in ('init', './init') for e in read_cpio(initrd)),
-            'Native initramfs needs /init')
-    source_dtb = validate_dtb((args.linux / 'linux.dtb').read_bytes())
-    cmdline = (args.linux / 'cmdline.txt').read_text().strip()
-    layout.update(linux_capacity=extent, initrd_capacity=len(initrd))
-    control = prepare_control(source_dtb, cmdline, work, BUILDDIR / 'scripts/dtc/dtc', layout, reference)
-    fit = make_linux_fit(work, compressed, initrd, layout)
-    bundle, fields = build_bundle(uboot, stock, layout, control, reference, fit)
-    validate(plan, reference, source_dtb, {'wrapped': len(bundle), 'linux': extent, 'initrd': len(initrd)})
+    source_dtb = validate_dtb(args.board_dtb.read_bytes())
+    validate_storage_tree(source_dtb)
+    control = prepare_control(source_dtb, work, BUILDDIR / 'scripts/dtc/dtc', layout, reference)
+    bundle, fields = build_bundle(uboot, stock, layout, control, reference)
+    validate(plan, reference, source_dtb, len(bundle))
     image = repack_android(stock, bundle)
     require(len(image) <= args.boot_capacity, 'Combined image exceeds the supplied boot partition capacity')
 
@@ -180,11 +111,11 @@ def build(args):
     for name, data in (('u-boot.bin', uboot), ('reference.dtb', reference)):
         (work / name).write_bytes(data)
     (output / 'selector.img').write_bytes(image)
-    synthetic = b'SYNTHETIC_DO_NOT_BOOT' in reference or b'Linux version synthetic-' in linux
+    synthetic = b'SYNTHETIC_DO_NOT_BOOT' in reference or b'Linux version synthetic-' in stock.kernel
     if synthetic:
         (output / 'DO-NOT-BOOT.txt').write_text('Synthetic host-test fixture. Never boot or flash this image.\n')
-    report = dict(schema=2, device='pipa', synthetic=synthetic, boot_mode='direct-uboot-experimental',
-                  uefi_loader=False, installation_supported=False, ram_only=True,
+    report = dict(schema=3, device='pipa', synthetic=synthetic, boot_mode='internal-esp-experimental',
+                  uefi_loader=True, installation_supported=False, ram_only=True,
                   image_sha256=sha(image), image_bytes=len(image), kernel_offset=stock.kernel_offset,
                   boot_capacity=args.boot_capacity, layout=layout, bundle=fields,
                   directory_offset=DIRECTORY_OFFSET, wrapped_kernel_bytes=len(bundle),
@@ -192,16 +123,16 @@ def build(args):
                   android_header_version=stock.version, original_android_boot_sha256=sha(stock.original),
                   original_android_kernel_sha256=sha(stock.kernel), original_kernel_bytes=len(stock.kernel),
                   original_image_size=stock.extent, android_ramdisk_sha256=sha(stock.ramdisk),
-                  android_kernel_was_gzip=stock.compressed, linux_kernel_sha256=sha(linux),
-                  linux_dtb_sha256=sha(source_dtb), kernel_release=release.group(1).decode(),
-                  initramfs_sha256=sha(initrd), fit_sha256=sha(fit), u_boot_sha256=sha(uboot),
+                  android_kernel_was_gzip=stock.compressed, board_dtb_sha256=sha(source_dtb),
+                  u_boot_sha256=sha(uboot),
                   control_dtb_sha256=sha(control), hardware_tested=False,
                   requires_matching_android_companions=True, requires_installed_updater=False,
                   android_handoff_dtb_sha256=sha(reference), ram_plan_sha256=sha(args.layout.read_bytes()),
-                  slot_switch_enabled=False, initramfs_unchanged=True)
+                  slot_switch_enabled=False, efi_fallback='/EFI/BOOT/BOOTAA64.EFI',
+                  variable_store='/ubootefi.var')
     (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     (output / 'selector.img.sha256').write_text(report['image_sha256'] + '  selector.img\n')
-    print(json.dumps({k: report[k] for k in ('image_sha256', 'image_bytes', 'kernel_release', 'ram_only')}, indent=2))
+    print(json.dumps({k: report[k] for k in ('image_sha256', 'image_bytes', 'boot_mode', 'ram_only')}, indent=2))
 
 
 if __name__ == '__main__':
@@ -210,7 +141,7 @@ if __name__ == '__main__':
     parser.add_argument('--android-dtb', type=Path, required=True, help='Live handoff DTB captured from Android')
     parser.add_argument('--layout', type=Path, required=True, help='Reviewed physical RAM plan for this tablet')
     parser.add_argument('--boot-capacity', type=lambda s: int(s, 0), required=True, help='Boot partition size in bytes')
-    parser.add_argument('--linux', type=Path, required=True, help='Directory with Image.gz, linux.dtb, initramfs.gz and cmdline.txt')
+    parser.add_argument('--board-dtb', type=Path, required=True, help='Matching pipa hardware DTB with its UFS controller and PHY')
     parser.add_argument('--u-boot', type=Path, default=BUILDDIR / 'u-boot-nodtb.bin')
-    parser.add_argument('--output', type=Path, default=ROOT / '.build/menu')
+    parser.add_argument('--output', type=Path, default=ROOT / '.build/esp-menu')
     build(parser.parse_args())

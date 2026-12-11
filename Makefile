@@ -2,8 +2,8 @@
 PYTHON ?= python3
 QA_PYTHON ?= .venv/bin/python
 JOBS ?= 4
-FIXTURE_DIR ?= .build/synthetic
-SYNTHETIC_OUT ?= .build/synthetic-menu
+FIXTURE_DIR ?= .build/esp-synthetic
+SYNTHETIC_OUT ?= .build/esp-synthetic-menu
 
 .PHONY: test build synthetic-check preview public-check source-release
 
@@ -17,10 +17,11 @@ build:
 synthetic-check:
 	$(PYTHON) tools/make_test_inputs.py --output $(FIXTURE_DIR)
 	$(PYTHON) tools/build_menu.py --android $(FIXTURE_DIR)/android.img \
-	  --android-dtb $(FIXTURE_DIR)/android-handoff.dtb --linux $(FIXTURE_DIR)/linux \
+	  --android-dtb $(FIXTURE_DIR)/android-handoff.dtb --board-dtb $(FIXTURE_DIR)/linux/linux.dtb \
 	  --layout $(FIXTURE_DIR)/layout.json --boot-capacity 0x8000000 \
 	  --output $(SYNTHETIC_OUT)
 	$(QA_PYTHON) tools/verify_arm64.py --directory $(SYNTHETIC_OUT)
+	$(QA_PYTHON) tools/verify_esp_clocks.py
 
 preview:
 	mkdir -p .build/preview

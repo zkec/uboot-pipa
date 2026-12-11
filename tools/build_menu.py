@@ -8,7 +8,7 @@ import struct
 
 from common import ROOT, require, sha
 from esp_board import validate_storage_tree
-from fdt import prepare_control
+from fdt import prepare_control, properties
 from formats import MAX_KERNEL, align, android_boot, arm64_image, repack_android, validate_dtb
 from layout import DT_BYTES, initrd_range, parse_plan, tree_ranges, validate
 

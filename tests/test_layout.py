@@ -4,8 +4,11 @@ import shutil
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'tools'))
 from common import Error
+from build_menu import build_bundle
+from formats import android_boot
 from make_test_inputs import create,PLAN
 from layout import validate
 from fdt import prepare_control,properties
@@ -19,6 +22,13 @@ class LayoutTests(unittest.TestCase):
     def tearDown(self):self.tmp.cleanup()
     def check(self,plan=None,android=None):return validate(plan or PLAN,android or self.android,self.native,self.image_size)
     def test_valid(self):self.assertEqual(self.check()['android_load'],0xa0000000)
+    def test_empty_stock_ramdisk_uses_abl_handoff(self):
+        stock = replace(android_boot((self.root/'android.img').read_bytes()), ramdisk=b'')
+        without_initrd = self.android.replace(b'linux,initrd-', b'unused,entry-')
+        for reference, required in ((self.android, 1), (without_initrd, 0)):
+            with self.subTest(required=required):
+                _, directory = build_bundle(b'', stock, self.check(), self.native, reference)
+                self.assertEqual(directory['android_requires_initrd'], required)
     def test_overlap(self):
         p=dict(PLAN,linux_dtb=PLAN['control_dtb'])
         with self.assertRaisesRegex(Error,'overlap'):self.check(p)

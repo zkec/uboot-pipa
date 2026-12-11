@@ -1,66 +1,44 @@
-# Development
+# PC tests and source guide
 
-## Reproduce the host build
+Build the menu using the steps in the [README](../README.md). Run the commands below on the Linux computer, from the folder that contains the Makefile. You can leave the tablet disconnected for every test on this page.
 
-Install the [requirements](REQUIREMENTS.md), then run from the repository root:
+## Check the build
 
-```sh
-make test
-python3 tools/build_uboot.py --jobs 4
-make synthetic-check
-```
+| Command | What to look for |
+| --- | --- |
+| `make test` | The image-format, memory-layout and menu tests finish with `OK`. |
+| `make build` | The compiler produces `.build/u-boot/u-boot-nodtb.bin`. This is the U-Boot part of a future boot image. |
+| `make synthetic-check` | The test creates fake device files and runs the built ARM64 code in the Unicorn emulator. `.build/synthetic-menu/qa.json` lists the results. |
+| `make preview` | Open `.build/preview/menu.ppm` to see the menu artwork. |
 
-`build_uboot.py` checks out upstream U-Boot `v2026.10` at commit `5508406582f6f7120dce0c4b3059819a41788db2`, applies the pipa patches and configuration, copies the menu sources, and builds in `.build/`. It records the source/configuration hashes in `.build/u-boot/build-manifest.json`.
-
-An existing local U-Boot Git repository containing that commit can be used without changing its working tree:
-
-```sh
-python3 tools/build_uboot.py --source /path/to/u-boot --jobs 4
-```
-
-The source option shares local Git objects into the isolated `.build/` checkout. Keep the original object store available while using that build directory.
-
-`make test` runs standard-library Python and native C tests. `make synthetic-check` generates fake Android/Linux inputs, builds a combined image and exercises the compiled direct-entry code in Unicorn. Both are host tests. **Never send synthetic images to a tablet.** These checks do not emulate Qualcomm secure firmware, ABL, the display controller or a complete Android/Linux boot.
-
-For a new candidate, always use a fresh output directory. Repeat the synthetic check with `make synthetic-check FIXTURE_DIR=.build/synthetic-2 SYNTHETIC_OUT=.build/synthetic-menu-2` to preserve previous output. The build tools never flash an image or reboot a device.
-
-## Renderer and artwork
-
-The same [`menu-render.h`](../assets/menu-render.h) is compiled into U-Boot and the host preview. Its content box scales and centers on pipa's portrait screen. The preview accepts optional dimensions, selected entry, BGR pixel order and failure-message state:
+**Keep synthetic images on the computer.** They contain fake kernels. To repeat the check without overwriting the first result, give it two fresh folders.
 
 ```sh
-make preview
-.build/preview/menu-preview 720 1152 0 > .build/preview/android.ppm
-.build/preview/menu-preview 2880 1800 1 > .build/preview/linux-landscape.ppm
+make synthetic-check FIXTURE_DIR=.build/inputs-2 SYNTHETIC_OUT=.build/test-2
 ```
 
-Selections are `0` Android, `1` Linux, `2` Restart, `3` Bootloader and `4` Power off. The checked-in PNG is a host rendering, not a photograph or proof of hardware operation.
+The ARM64 tests run the compiled U-Boot entry point, validate the memory plan, and follow the Android choice to the entry of a sample Android kernel with the live device tree. For Linux they check unpacking the bundled kernel and placing it in memory. Startup of the two real operating systems and operation of the screen and buttons still need testing on pipa. [Tablet guide](TABLET.md)
 
-The framebuffer tests cover all five choices, portrait and landscape geometries, row padding, RGB/BGR packing and invalid dimensions. Optional sanitizer instrumentation:
+## Find the code
+
+| If you want to understand… | Start here |
+| --- | --- |
+| Which upstream code the compiler uses | [Build script](../tools/build_uboot.py) and [upstream pipa board description](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm64/qcom/sm8250-xiaomi-pipa.dts) |
+| How the PC puts the menu and the Android kernel into one image | [Image builder](../tools/build_menu.py) |
+| How U-Boot receives the current Android device tree and checks it against the reference | [ARM64 entry](../src/pipa_menu/pipa_entry.S) and [handoff checks](../src/pipa_menu/pipa_direct.c) |
+| What runs when you press Power on a choice | [Menu](../src/pipa_menu/pipa_menu.c), [Android handoff](../src/pipa_menu/pipa_android.c) and [native Linux boot commands](../configs/pipa.env) |
+
+The build pins U-Boot `v2026.10` at `5508406582f6f7120dce0c4b3059819a41788db2`. `.build/u-boot/build-manifest.json` records the inputs and firmware hash. If you already have that revision in a local Git checkout, you can use its objects for the build.
 
 ```sh
-PIPA_RENDER_ASAN=1 python3 -m unittest discover -s tests -p test_renderer.py -v
+python3 tools/build_uboot.py --source /path/to/your/u-boot --jobs 4
 ```
 
-The existing Android/Tux artwork can be reused without regeneration. See [artwork attribution](../assets/ARTWORK.txt) before changing or redistributing it.
-
-## Source release
+## Make a ZIP to share
 
 ```sh
 make public-check
 make source-release
 ```
 
-The release tool produces `dist/uboot-pipa-source.zip` with a SHA-256 manifest. It includes source, documentation and artwork. It excludes `.git`, private input data, virtual environments, build output and the release directory itself. The checker rejects recognized firmware/executable payloads, key material, local home paths and private LAN addresses in the public file set.
-
-Review `git diff` and the archive contents before publishing. Keep `private/` and `.build/` ignored. Do not publish device captures or an entire working development directory.
-
-## Source references
-
-- [Upstream U-Boot at the pinned revision](https://github.com/u-boot/u-boot/tree/5508406582f6f7120dce0c4b3059819a41788db2)
-- [Pinned pipa device tree](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm64/qcom/sm8250-xiaomi-pipa.dts)
-- [Pinned PM8150 device tree](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm64/qcom/pm8150.dtsi)
-- [Qualcomm PON reboot driver in Linux](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/power/reset/qcom-pon.c)
-- [ARM64 Linux boot protocol](https://docs.kernel.org/arch/arm64/booting.html)
-- [Android boot-image header documentation](https://source.android.com/docs/core/architecture/bootloader/boot-image-header)
-- [Original sheng menu project](https://github.com/zkec/uboot-sheng)
+Share `dist/uboot-pipa-source.zip` if you want to send the source. Private captures, test images and compiled firmware stay outside that archive.

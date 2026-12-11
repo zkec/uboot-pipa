@@ -1,76 +1,70 @@
-# Development
+# PC tests and source guide
 
-## Reproduce the host build
+Build the menu using the steps in the [README](../README.md). Run the commands below on the Linux computer, from the folder that contains the Makefile. You can leave the tablet disconnected for every test on this page.
 
-Install the [requirements](REQUIREMENTS.md), then run from the repository root:
+## Check the build
+
+| Command | What to look for |
+| --- | --- |
+| `make test` | The image-format, memory-layout and menu tests finish with `OK`. |
+| `make build` | The compiler produces `.build/u-boot-esp/u-boot-nodtb.bin`. This is the U-Boot part of a future boot image. |
+| `make synthetic-check` | The test creates fake device files and runs the built ARM64 code in the Unicorn emulator. `.build/esp-synthetic-menu/qa.json` lists the results. |
+| `make preview` | Open `.build/preview/menu.ppm` to see the menu artwork. |
+
+**Keep synthetic images on the computer.** They contain fake kernels. To repeat the check without overwriting the first result, give it two fresh folders.
 
 ```sh
-make test
-python3 tools/build_uboot.py --jobs 4
-make synthetic-check
+make synthetic-check FIXTURE_DIR=.build/inputs-2 SYNTHETIC_OUT=.build/test-2
 ```
 
-`build_uboot.py` checks out upstream U-Boot `v2026.10` at commit `5508406582f6f7120dce0c4b3059819a41788db2`, applies the pipa patches and configuration, copies the menu sources, and builds in `.build/`. It records the source/configuration hashes in `.build/u-boot-esp/build-manifest.json`.
-
-An existing local U-Boot Git repository containing that commit can be used without changing its working tree:
-
-```sh
-python3 tools/build_uboot.py --source /path/to/u-boot --jobs 4
-```
-
-The source option shares local Git objects into the isolated `.build/` checkout. Keep the original object store available while using that build directory.
-
-`make test` runs standard-library Python and native C tests. `make synthetic-check` generates a synthetic Android image and a board description, builds an ESP menu image and exercises compiled ARM64 entry, ESP selection and Android handoff routines in Unicorn. Both are host tests. **Never send synthetic images to a tablet.** These checks do not emulate Qualcomm secure firmware, ABL, the display controller or a complete Android/Linux boot.
-
-For a new candidate, always use a fresh output directory. Repeat the synthetic check with `make synthetic-check FIXTURE_DIR=.build/synthetic-2 SYNTHETIC_OUT=.build/synthetic-menu-2` to preserve previous output. The build tools never flash an image or reboot a device.
+The ARM64 checks exercise the handoff to Android, how the menu finds the ESP, and which parts of memory it makes available to EFI. They also exercise clock and memory-management code with simulated hardware. Xiaomi’s bootloader, physical internal storage, screen, buttons and startup of both operating systems still need testing on a real pipa. [Tablet guide](TABLET.md)
 
 ## Run real ARM64 GRUB in QEMU
 
-Once the cross-build is available, run the following to boot two distinguishable GRUB applications. It uses the same ESP boot function and a fresh virtual disk. QEMU supplies the board DT and a virtio controller to access that disk.
+QEMU runs a virtual ARM64 computer on your PC. This optional test boots GRUB twice from a disposable disk image. The first boot uses `/EFI/BOOT/BOOTAA64.EFI`. The second boot uses a saved entry pointing at a different copy of GRUB. This tests the same EFI boot function used by pipa, with QEMU providing the disk and device tree.
+
+After `make build`, install these additional tools on Debian or Ubuntu.
+
+```sh
+sudo apt install qemu-system-arm fdisk dosfstools mtools grub-common
+```
+
+You also need the **ARM64 EFI modules matching your installed version of `grub-common`**. On an ARM64 Debian PC they are available in `grub-efi-arm64-bin`. If `/usr/lib/grub/arm64-efi/modinfo.sh` exists, run the test directly.
 
 ```sh
 python3 tools/test_esp_qemu.py --jobs 4
 ```
 
-The test needs `qemu-system-aarch64`, `sfdisk`, `mkfs.fat`, Mtools and `grub-mkimage` with matching ARM64 EFI modules. If the modules are elsewhere, pass `--grub-modules /path/to/arm64-efi`. The separate [NVRAM test instructions](ESP-VARIABLES.md) exercise U-Boot’s variable store across cold starts.
-
-## Renderer and artwork
-
-The same [`menu-render.h`](../assets/menu-render.h) is compiled into U-Boot and the host preview. Its content box scales and centers on pipa's portrait screen. The preview accepts optional dimensions, selected entry, BGR pixel order and failure-message state:
+On an x86-64 PC that lacks these modules, run `dpkg-query -W grub-common` to find the package version. Download the matching `grub-efi-arm64-bin` package for ARM64 from your distribution into the existing `.build/` folder. With one matching package there, extract it and pass its module directory to the test. [Debian package information](https://packages.debian.org/trixie/grub-efi-arm64-bin)
 
 ```sh
-make preview
-.build/preview/menu-preview 720 1152 0 > .build/preview/android.ppm
-.build/preview/menu-preview 2880 1800 1 > .build/preview/linux-landscape.ppm
+dpkg-deb -x .build/grub-efi-arm64-bin_*_arm64.deb .build/grub-modules
+python3 tools/test_esp_qemu.py --jobs 4 \
+  --grub-modules "$PWD/.build/grub-modules/usr/lib/grub/arm64-efi"
 ```
 
-Selections are `0` Android, `1` Linux, `2` Restart, `3` Bootloader and `4` Power off. The checked-in PNG is a host rendering, not a photograph or proof of hardware operation.
+Success ends with `PASS fallback GRUB and persistent Boot0007 in a fresh AArch64 QEMU process`. See the [EFI variable guide](ESP-VARIABLES.md) to test saving a change made by Linux.
 
-The framebuffer tests cover all five choices, portrait and landscape geometries, row padding, RGB/BGR packing and invalid dimensions. Optional sanitizer instrumentation:
+## Find the code
+
+| If you want to understand… | Start here |
+| --- | --- |
+| Which upstream code the compiler uses | [Build script](../tools/build_uboot.py) and [upstream pipa board description](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm64/qcom/sm8250-xiaomi-pipa.dts) |
+| How the PC puts the menu and the Android kernel into one image | [Image builder](../tools/build_menu.py) |
+| How U-Boot receives the current Android device tree and checks it against the reference | [ARM64 entry](../src/pipa_menu/pipa_entry.S) and [handoff checks](../src/pipa_menu/pipa_direct.c) |
+| What runs when you press Power on a choice | [Menu](../src/pipa_menu/pipa_menu.c), [Android handoff](../src/pipa_menu/pipa_android.c) and [ESP boot](../src/pipa_menu/pipa_esp.c) |
+
+The build pins U-Boot `v2026.10` at `5508406582f6f7120dce0c4b3059819a41788db2`. `.build/u-boot-esp/build-manifest.json` records the inputs and firmware hash. If you already have that revision in a local Git checkout, you can use its objects for the build.
 
 ```sh
-PIPA_RENDER_ASAN=1 python3 -m unittest discover -s tests -p test_renderer.py -v
+python3 tools/build_uboot.py --source /path/to/your/u-boot --jobs 4
 ```
 
-The existing Android/Tux artwork can be reused without regeneration. See [artwork attribution](../assets/ARTWORK.txt) before changing or redistributing it.
-
-## Source release
+## Make a ZIP to share
 
 ```sh
 make public-check
 make source-release
 ```
 
-The release tool produces `dist/uboot-pipa-esp-source.zip` with a SHA-256 manifest. It includes source, documentation and artwork. It excludes `.git`, private input data, virtual environments, build output and the release directory itself. The checker rejects recognized firmware/executable payloads, key material, local home paths and private LAN addresses in the public file set.
-
-Review `git diff` and the archive contents before publishing. Keep `private/` and `.build/` ignored. Do not publish device captures or an entire working development directory.
-
-## Source references
-
-- [Upstream U-Boot at the pinned revision](https://github.com/u-boot/u-boot/tree/5508406582f6f7120dce0c4b3059819a41788db2)
-- [Pinned pipa device tree](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm64/qcom/sm8250-xiaomi-pipa.dts)
-- [Pinned PM8150 device tree](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm64/qcom/pm8150.dtsi)
-- [Qualcomm PON reboot driver in Linux](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/power/reset/qcom-pon.c)
-- [ARM64 Linux boot protocol](https://docs.kernel.org/arch/arm64/booting.html)
-- [Android boot-image header documentation](https://source.android.com/docs/core/architecture/bootloader/boot-image-header)
-- [Original sheng menu project](https://github.com/zkec/uboot-sheng)
+Share `dist/uboot-pipa-esp-source.zip` if you want to send the source. Private captures, test images and compiled firmware stay outside that archive.

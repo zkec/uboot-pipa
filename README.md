@@ -1,34 +1,36 @@
 # Xiaomi Pad 6 boot menu · ESP version
 
-This version of the Android / Linux menu for the Xiaomi Pad 6 (`pipa`, Snapdragon 870) boots an AArch64 EFI loader from the internal **EFI System Partition (ESP)**. The `direct` branch retains the version with the Linux kernel and initramfs inside the boot image.
+An Android/Linux boot menu for the Xiaomi Pad 6 (`pipa`, Snapdragon 870). This README covers the `esp` version.
 
-**Status:** cross-built and tested on a host. A physical pipa boot still needs verification. The repository distributes source and host tests.
+**Hardware status.** Both variants have been tested on a build computer. Booting on a physical Xiaomi Pad 6 still needs verification. The repository provides source and host tests.
+
+## Choose a branch
+
+Both versions offer the same Android/Linux menu. Selecting Android starts the stock Android kernel with the device tree and ramdisk supplied by Xiaomi’s bootloader. Both choices keep the current A/B slot. The branches differ in how they start Linux.
+
+| Branch | Where Linux boots from | When you update Linux |
+| --- | --- | --- |
+| [**`direct`**](https://github.com/zkec/uboot-pipa/tree/direct) | U-Boot starts the native kernel and initramfs bundled in `boot.img`. This path needs no EFI System Partition. | Rebuild the menu image when the kernel or initramfs changes. |
+| [**`esp`**](https://github.com/zkec/uboot-pipa/tree/esp) | U-Boot finds the single FAT EFI System Partition (ESP) on internal storage and starts an ARM64 EFI loader such as GRUB. | Update the kernel, initramfs and configuration used by your EFI loader independently of the menu image. |
 
 <p align="center"><img src="assets/preview.png" width="360" alt="Android and Linux choices in the pipa boot menu"></p>
 
-Use Volume Up/Down to select an entry and Power to confirm. Xiaomi’s bootloader first starts U-Boot from the current slot. The two OS choices keep that slot selected.
-
-| Choice | Boot path |
-| --- | --- |
-| **Android** | Start the stock Android kernel with the live device tree and ramdisk Xiaomi’s bootloader prepared for this boot. |
-| **Linux** | Find the single GPT ESP on internal UFS, load the EFI variables, and try the registered boot entries. If none can be loaded, try `/EFI/BOOT/BOOTAA64.EFI` on that ESP. GRUB or another AArch64 EFI loader can then start Linux. |
-
-The Android boot image carries U-Boot, the stock Android kernel and the device-tree data needed for handoff. The Linux kernel, initramfs and boot configuration live on the storage used by your EFI loader. Updating those files does not require rebuilding this menu.
+Use Volume Up/Down to choose an entry and Power to confirm. Selecting **Linux** tries the one-time EFI boot entry (`BootNext`), then the entries in `BootOrder`. If none can be loaded, U-Boot tries `/EFI/BOOT/BOOTAA64.EFI` on the selected ESP. The loader can read the Linux kernel and initramfs from any filesystem it supports.
 
 U-Boot stores ordinary EFI variables in `/ubootefi.var` on the ESP. To keep boot-order changes made from **Linux** across a restart, use the included sync helper after editing them. [EFI variables and Linux instructions](docs/ESP-VARIABLES.md)
 
-## Start here
+## Build the ESP version
 
 1. Read [requirements](docs/REQUIREMENTS.md).
 2. Build and run the [host-only development checks](docs/DEVELOPMENT.md).
 3. Review [what remains untested](docs/LIMITATIONS.md).
 4. With a real tablet available, follow the [bring-up checklist](docs/BRINGUP.md) before considering any temporary boot.
 
-From a Linux checkout containing the `esp` branch:
+On a Linux build computer:
 
 ```sh
+git clone --branch esp https://github.com/zkec/uboot-pipa.git
 cd uboot-pipa
-git switch esp
 # Install the dependencies listed in docs/REQUIREMENTS.md first.
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-test.txt

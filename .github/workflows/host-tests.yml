@@ -1,0 +1,40 @@
+name: Host tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  unit-and-source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential device-tree-compiler
+      - name: Unit tests and public source package
+        run: |
+          make test
+          make public-check
+          make source-release
+
+  uboot-and-wrapper:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build and emulator dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git build-essential bc bison flex \
+            libssl-dev libgnutls28-dev python3 python3-venv python3-dev \
+            python3-pyelftools swig gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm device-tree-compiler xxd
+          python3 -m venv .venv
+          .venv/bin/pip install -r requirements-test.txt
+      - name: Build pinned U-Boot and test actual ARM64 wrapper
+        run: |
+          make build JOBS=2
+          make synthetic-check

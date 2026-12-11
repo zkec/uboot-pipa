@@ -1,0 +1,196 @@
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 35735f15..9f07c465 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -155,6 +155,38 @@ static int qcom_parse_memory(const void *fdt)
+ 	gd->ram_base = prevbl_ddr_banks[0].start;
+ 	gd->ram_size = ram_end - gd->ram_base;
+ 
++	/* The experimental Pipa wrapper has validated this arena against the
++	 * live ABL RAM map, all reservations and all preserved payloads. Keep
++	 * the full bank list for Linux, but relocate U-Boot only in this arena.
++	 */
++	if (!fdt_node_check_compatible(fdt, 0, "xiaomi,pipa")) {
++		const fdt64_t *arena;
++		u64 start, size;
++		bool contained = false;
++		int chosen = fdt_path_offset(fdt, "/chosen");
++
++		arena = fdt_getprop(fdt, chosen, "pipa,uboot-arena", &memsize);
++		if (!arena || memsize != 16)
++			return -EINVAL;
++		start = get_unaligned_be64(arena);
++		size = get_unaligned_be64(arena + 1);
++		if ((start & (SZ_2M - 1)) || (size & (SZ_2M - 1)) ||
++		    size < SZ_128M || size > SZ_512M || start + size < start)
++			return -EINVAL;
++		for (i = 0; i < banks; ++i) {
++			u64 bank_start = prevbl_ddr_banks[i].start;
++			u64 bank_size = prevbl_ddr_banks[i].size;
++
++			if (start >= bank_start && start - bank_start <= bank_size &&
++			    size <= bank_size - (start - bank_start))
++				contained = true;
++		}
++		if (!contained)
++			return -EINVAL;
++		gd->ram_base = start;
++		gd->ram_size = size;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -366,14 +398,16 @@ static const char *get_cmdline(void)
+ void qcom_set_serialno(void)
+ {
+ 	const char *cmdline = get_cmdline();
+-	char serial[32];
++	char serial[32] = { 0 };
+ 
+ 	if (!cmdline) {
+ 		log_debug("Failed to get bootargs\n");
+ 		return;
+ 	}
+ 
+-	get_cmdline_option(cmdline, "androidboot.serialno=", serial, sizeof(serial));
++	if (get_cmdline_option(cmdline, "androidboot.serialno=", serial,
++			       sizeof(serial) - 1))
++		return;
+ 	if (serial[0] != '\0')
+ 		env_set("serial#", serial);
+ }
+@@ -526,6 +560,40 @@ int board_late_init(void)
+ 	phys_addr_t addr;
+ 	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
+ 
++	/* Do not let the generic late-init allocator pick buffers in unrelated
++	 * RAM on an unqualified Pipa firmware. Only the wrapper-validated OS
++	 * DTB destination is written. Linux still receives the full bank list.
++	 */
++	if (!fdt_node_check_compatible(fdt_blob, 0, "xiaomi,pipa")) {
++		const fdt64_t *dest;
++		u64 target;
++		int length, i, chosen = fdt_path_offset(fdt_blob, "/chosen");
++		bool contained = false;
++
++		dest = fdt_getprop(fdt_blob, chosen, "pipa,os-fdt", &length);
++		if (!dest || length != 8 || fdt_totalsize(fdt_blob) > SZ_2M - SZ_64K)
++			return -EINVAL;
++		target = get_unaligned_be64(dest);
++		if ((target & (SZ_4K - 1)) || target < 0x80000000ULL ||
++		    target + SZ_2M < target)
++			return -EINVAL;
++		for (i = 0; i < CONFIG_NR_DRAM_BANKS; ++i) {
++			u64 start = gd->dram[i].start, size = gd->dram[i].size;
++
++			if (target >= start && target - start <= size &&
++			    SZ_2M <= size - (target - start))
++				contained = true;
++		}
++		if (!contained)
++			return -EINVAL;
++		memcpy((void *)(uintptr_t)target, fdt_blob, fdt_totalsize(fdt_blob));
++		if (env_set_hex("fdt_addr_r", target))
++			return -EINVAL;
++		configure_env();
++		qcom_show_boot_source();
++		return 0;
++	}
++
+ 	/* We need to be fairly conservative here as we support boards with just 1G of TOTAL RAM */
+ 	status |= !lmb_alloc(SZ_128M, &addr) ?
+ 		env_set_hex("loadaddr", addr) : 1;
+@@ -724,6 +792,16 @@ void enable_caches(void)
+ 	u64 pt_size;
+ 	ulong carveout_start;
+ 
++	/* Initial Pipa bring-up keeps data caching and translation disabled.
++	 * ABL hands this wrapper MMU/D-cache off; its entry checks both bits.
++	 * Do not construct the generic broad DDR map or speculate into secure
++	 * firmware reservations. I-cache alone does not require that DDR map.
++	 */
++	if (!fdt_node_check_compatible(gd->fdt_blob, 0, "xiaomi,pipa")) {
++		icache_enable();
++		return;
++	}
++
+ 	gd->arch.tlb_fillptr = tlb_addr;
+ 
+ 	build_mem_map();
+diff --git a/drivers/gpio/qcom_pmic_gpio.c b/drivers/gpio/qcom_pmic_gpio.c
+index ad4a70dd..3f385336 100644
+--- a/drivers/gpio/qcom_pmic_gpio.c
++++ b/drivers/gpio/qcom_pmic_gpio.c
+@@ -38,6 +38,7 @@
+ #define REG_SUBTYPE_GPIO_MV_VIN3          0x13
+ 
+ #define REG_STATUS             0x08
++#define REG_RT_STATUS          0x10
+ #define REG_STATUS_VAL_MASK    0x1
+ 
+ /* MODE_CTL */
+@@ -127,11 +128,13 @@ static int qcom_gpio_set_direction(struct udevice *dev, unsigned int offset,
+ 
+ 	_qcom_gpio_set_direction(dev, offset, input, value);
+ 
+-	/* Set the right pull (no pull) */
+-	ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
+-			     REG_DIG_PULL_NO_PU);
+-	if (ret < 0)
+-		return ret;
++	/* Preserve the firmware's input bias, including the Volume Up pull-up. */
++	if (!input) {
++		ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
++				     REG_DIG_PULL_NO_PU);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	/* Configure output pin drivers if needed */
+ 	if (!input) {
+@@ -204,7 +207,8 @@ static int qcom_gpio_get_value(struct udevice *dev, unsigned offset)
+ 	uint32_t gpio_base = plat->pid + REG_OFFSET(offset);
+ 	int reg;
+ 
+-	reg = pmic_reg_read(plat->pmic, gpio_base + REG_STATUS);
++	reg = pmic_reg_read(plat->pmic, gpio_base +
++			    (plat->lv_mv_type ? REG_RT_STATUS : REG_STATUS));
+ 	if (reg < 0)
+ 		return reg;
+ 
+@@ -322,7 +326,9 @@ static int qcom_gpio_probe(struct udevice *dev)
+ 	}
+ 
+ 	plat->lv_mv_type = val == REG_SUBTYPE_GPIO_LV ||
+-			   val == REG_SUBTYPE_GPIO_MV;
++			   val == REG_SUBTYPE_GPIO_MV ||
++			   val == REG_SUBTYPE_GPIO_LV_VIN2 ||
++			   val == REG_SUBTYPE_GPIO_MV_VIN3;
+ 
+ 	/*
+ 	 * Parse basic GPIO count specified via the gpio-ranges property
+diff --git a/drivers/video/simplefb.c b/drivers/video/simplefb.c
+index 631ae00b..2470e228 100644
+--- a/drivers/video/simplefb.c
++++ b/drivers/video/simplefb.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <dm.h>
++#include <cpu_func.h>
+ #include <fdtdec.h>
+ #include <fdt_support.h>
+ #include <log.h>
+@@ -49,7 +50,10 @@ static int simple_video_probe(struct udevice *dev)
+ 	/* The framebuffer buffer might not be mapped on some devices */
+ 	if (plat->base % SZ_4K)
+ 		log_warning("Framebuffer base %lx is not 4k aligned!\n", plat->base);
+-	mmu_map_region((phys_addr_t)plat->base, (phys_addr_t)ALIGN(plat->size, SZ_4K), false);
++	/* Pipa bring-up runs with MMU/D-cache off, so no page table exists. */
++	if (dcache_status())
++		mmu_map_region((phys_addr_t)plat->base,
++			       (phys_addr_t)ALIGN(plat->size, SZ_4K), false);
+ #endif
+ 
+ 	video_set_flush_dcache(dev, true);

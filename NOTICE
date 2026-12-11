@@ -1,0 +1,37 @@
+Xiaomi Pad 6 (pipa) experimental native boot menu
+Derived from the native boot menu in https://github.com/zkec/uboot-sheng
+Project repository: https://github.com/zkec/uboot-pipa
+
+Independent project tooling, host tests and documentation:
+GNU GPL version 3 only (SPDX: GPL-3.0-only). Full text: LICENSE.
+
+Boot-runtime integration is a required exception. src/, configs/, patches/,
+assets/menu-art.h and assets/menu-render.h remain GPL-2.0-or-later.
+Full GPLv2 text: LICENSES/GPL-2.0.txt. U-Boot includes GPLv2-only components,
+so the combined runtime must remain GPLv2-compatible. See docs/LICENSING.md.
+
+U-Boot v2026.10 / commit 5508406582f6f7120dce0c4b3059819a41788db2:
+https://github.com/u-boot/u-boot
+Pipa device-tree work includes Luka Panio and other upstream contributors;
+retain the original copyright and license headers in fetched sources.
+
+libfdt retains its upstream dual GPL/BSD license and copyright notices.
+See vendor/libfdt/GPL and vendor/libfdt/BSD-2-Clause.
+
+Android head icon: Simple Icons, CC0, with Android robot artwork originating
+from Google under CC BY 3.0. Google/Android trademarks remain their owners'.
+https://github.com/simple-icons/simple-icons
+https://developer.android.com/distribute/marketing-tools/brand-guidelines
+https://creativecommons.org/licenses/by/3.0/
+
+Tux: original illustration by Larry Ewing using The GIMP; vector by Garrett
+LeSage, refined by IFo Hancroft, published as CC0 in garrett/Tux. The supplied
+flat-color derivative preserves contours and replaces shading with flat fills.
+https://github.com/garrett/Tux
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Reference text masks were rendered with Inter (Rasmus Andersson, SIL OFL).
+No font file is bundled; optional regeneration accepts the owner's font path.
+https://github.com/rsms/inter
+
+This community project is not affiliated with Xiaomi, Google or Debian.

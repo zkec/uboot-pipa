@@ -1,12 +1,23 @@
-# Xiaomi Pad 6 native boot menu
+# Xiaomi Pad 6 boot menu
 
 A Volume/Power-controlled **Android / Linux** boot menu for **Xiaomi Pad 6 (`pipa`, Snapdragon 870 / SM8250 family)**, adapted from [uboot-sheng](https://github.com/zkec/uboot-sheng).
 
-**Experimental source port. No pipa tablet has been tested.** This repository provides build tools and host tests, not a qualified image or installer. It does not flash partitions, change slots, install Linux, or install an update service.
+**Hardware status.** Both variants have been tested on a build computer. Booting on a physical Xiaomi Pad 6 still needs verification. The repository provides source and host tests.
+
+## Choose a branch
+
+Both versions offer the same Android/Linux menu. Selecting Android starts the stock Android kernel with the device tree and ramdisk supplied by Xiaomi’s bootloader. Both choices keep the current A/B slot. The branches differ in how they start Linux.
+
+| Branch | Where Linux boots from | When you update Linux |
+| --- | --- | --- |
+| [**`direct`**](https://github.com/zkec/uboot-pipa/tree/direct) | U-Boot starts the native kernel and initramfs bundled in `boot.img`. This path needs no EFI System Partition. | Rebuild the menu image when the kernel or initramfs changes. |
+| [**`esp`**](https://github.com/zkec/uboot-pipa/tree/esp) | U-Boot finds the single FAT EFI System Partition (ESP) on internal storage and starts an ARM64 EFI loader such as GRUB. | Update the kernel, initramfs and configuration used by your EFI loader independently of the menu image. |
+
+The default branch (`main`) currently contains the `direct` version. The build instructions below are for that version. For an EFI setup, follow the [ESP build instructions](https://github.com/zkec/uboot-pipa/blob/esp/docs/DEVELOPMENT.md).
 
 <p align="center"><img src="assets/preview.png" width="360" alt="Portrait boot menu with Android and Linux cards, Restart, Bootloader and Power off"></p>
 
-The intended menu keeps the sheng design: a black background, Android head and colored Tux icons, Volume Up/Down navigation, and Power to select. Linux boots directly without an added UEFI stage. Restart, Xiaomi bootloader and Power off actions are included for hardware qualification.
+Use Volume Up/Down to choose an entry and Power to confirm. The menu also offers Restart, Bootloader and Power off.
 
 ## How both systems use one slot
 
@@ -19,7 +30,7 @@ The builder takes the owner’s stock `boot.img`, Android handoff capture, Linux
 
 Choosing an OS does **not** select another A/B slot. There is no slot-switch command in this port. See [the architecture](docs/ARCHITECTURE.md) for the source paths and handoff details.
 
-## Start here
+## Build the direct version
 
 1. Read [requirements](docs/REQUIREMENTS.md).
 2. Build and run the [host-only development checks](docs/DEVELOPMENT.md).
@@ -29,7 +40,7 @@ Choosing an OS does **not** select another A/B slot. There is no slot-switch com
 To start on a Linux build computer:
 
 ```sh
-git clone https://github.com/zkec/uboot-pipa.git
+git clone --branch direct https://github.com/zkec/uboot-pipa.git
 cd uboot-pipa
 # Install the dependencies listed in docs/REQUIREMENTS.md first.
 python3 -m venv .venv
